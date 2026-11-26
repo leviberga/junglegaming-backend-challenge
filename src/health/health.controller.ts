@@ -9,4 +9,9 @@ export class HealthController {
     live() {
         return this.healthService.live();
     }
+
+    @Get('database')
+    database() {
+        return this.healthService.database();
+    }
 }
