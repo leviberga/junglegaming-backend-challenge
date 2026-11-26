@@ -67,44 +67,62 @@ A injeção de `HealthService` no `HealthController` por meio do tipo do constru
 
 O teste foi realizado por meio do endpoint `GET /health/live`, que retornou corretamente o estado da aplicação.
 
+## 6. Local Infrastructure — Docker Compose
+
+Foi configurado um ambiente local utilizando Docker Compose, com PostgreSQL 17 e LocalStack.
+
+- **PostgreSQL:** banco de dados relacional utilizado para persistência das operações.
+- **LocalStack:** ambiente local para simulação de serviços AWS, inicialmente com SQS habilitado.
+
+As configurações são externalizadas por meio de variáveis de ambiente, utilizando `.env` local e `.env.example` versionado.
+
+O PostgreSQL utiliza um volume nomeado para persistência dos dados, e ambos os serviços possuem healthchecks para verificar sua disponibilidade.
+
+Foi utilizada a imagem `localstack/localstack:4.12`, correspondente à antiga Community Edition, evitando a necessidade de autenticação por licença no ambiente local.
+
+**Decisão:** utilizar Docker Compose para fornecer dependências reproduzíveis durante o desenvolvimento e os testes de integração.
+
+**Escopo atual:** os serviços estão em execução e saudáveis. A criação das filas SQS e a integração com a aplicação serão realizadas em etapas posteriores.
+
 ---
 
-## 6. Princípios arquiteturais e invariantes
+## 7. Princípios arquiteturais e invariantes
 
 As seguintes diretrizes orientarão a implementação do domínio e da infraestrutura:
 
-### 6.1. Precisão financeira
+### 7.1. Precisão financeira
 
 Valores monetários não serão representados utilizando `number`, `float` ou `double` para operações financeiras.
 
 Será utilizado um Value Object `Money`, com representação decimal exata, escala de duas casas e identificação de moeda.
 
-### 6.2. Consistência transacional
+### 7.2. Consistência transacional
 
 As alterações de saldo, os registros no ledger, os registros de Inbox e os eventos de Outbox deverão respeitar as fronteiras transacionais definidas pelo domínio.
 
 Eventos não poderão ser publicados antes da confirmação da transação no banco de dados.
 
-### 6.3. Idempotência persistente
+### 7.3. Idempotência persistente
 
 A idempotência deverá ser garantida por mecanismos persistentes no banco de dados, utilizando restrições de unicidade e registros de processamento.
 
 Não será utilizada memória local como mecanismo de garantia de idempotência.
 
-### 6.4. Concorrência
+### 7.4. Concorrência
 
 O sistema deverá garantir a integridade dos saldos mesmo quando múltiplas instâncias processarem operações simultaneamente.
 
 A implementação deverá utilizar mecanismos de concorrência no banco de dados, evitando atualizações perdidas e saldos negativos.
 
-### 6.5. Ledger imutável
+### 7.5. Ledger imutável
 
 O ledger será append-only: entradas financeiras registradas não deverão ser alteradas ou removidas.
 
 Correções e reversões deverão ocorrer por meio de novas transações e novos lançamentos, preservando o histórico financeiro.
 
-### 6.6. Processamento assíncrono
+### 7.6. Processamento assíncrono
 
 O processamento de mensagens deverá considerar entrega at-least-once, permitindo reentregas sem duplicar efeitos financeiros.
 
 Os mecanismos de Inbox e Outbox serão utilizados para garantir a consistência entre o banco de dados e a comunicação assíncrona.
+
