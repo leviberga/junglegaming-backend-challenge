@@ -5,6 +5,7 @@ import { Money } from '../../../../../src/domain/shared/value-objects/money';
 import type { MoneyProps } from '../../../../../src/domain/shared/value-objects/money-props';
 import { InvalidMoneyError } from '../../../../../src/domain/shared/errors/invalid-money.error';
 import { MoneyOverflowError } from '../../../../../src/domain/shared/errors/money-overflow.error';
+import { CurrencyMismatchError } from '../../../../../src/domain/shared/errors/currency-mismatch.error';
 
 describe('Money', () => {
     describe('from', () => {
@@ -163,7 +164,7 @@ describe('Money', () => {
         expect(() => Money.zero('brl')).toThrow(InvalidMoneyError);
     });
 });
-describe('toString', () => {
+    describe('toString', () => {
     it('should return the amount and currency', () => {
         const money = Money.from({
             amount: '25',
@@ -177,6 +178,62 @@ describe('toString', () => {
         const money = Money.zero('USD');
 
         expect(money.toString()).toBe('0.00 USD');
+    });
+});
+    describe('add', () => {
+    it('should add two money values', () => {
+        const first = Money.from({ amount: '25.00', currency: 'BRL' });
+        const second = Money.from({ amount: '15.00', currency: 'BRL' });
+
+        expect(first.add(second).toJSON().amount).toBe('40.00');
+    });
+
+    it('should preserve decimal precision', () => {
+        const first = Money.from({ amount: '0.10', currency: 'BRL' });
+        const second = Money.from({ amount: '0.20', currency: 'BRL' });
+
+        expect(first.add(second).toJSON().amount).toBe('0.30');
+    });
+
+    it('should correctly handle repeated additions', () => {
+        let total = Money.zero('BRL');
+        const cent = Money.from({ amount: '0.01', currency: 'BRL' });
+
+        for (let i = 0; i < 1000; i++) {
+            total = total.add(cent);
+        }
+
+        expect(total.toJSON().amount).toBe('10.00');
+    });
+
+    it('should reject different currencies', () => {
+        const first = Money.from({ amount: '10.00', currency: 'BRL' });
+        const second = Money.from({ amount: '10.00', currency: 'USD' });
+
+        expect(() => first.add(second)).toThrow(CurrencyMismatchError);
+    });
+
+    it('should reject results above the maximum supported amount', () => {
+        const first = Money.from({
+            amount: '99999999999999999.99',
+            currency: 'BRL',
+        });
+        const second = Money.from({ amount: '0.01', currency: 'BRL' });
+
+        expect(() => first.add(second)).toThrow(MoneyOverflowError);
+    });
+
+    it('should not mutate the original operands', () => {
+        const first = Money.from({ amount: '25.00', currency: 'BRL' });
+        const second = Money.from({ amount: '15.00', currency: 'BRL' });
+
+        const firstSnapshot = first.toJSON();
+        const secondSnapshot = second.toJSON();
+
+        first.add(second);
+
+        expect(first.toJSON()).toEqual(firstSnapshot);
+        expect(second.toJSON()).toEqual(secondSnapshot);
     });
 });
 });

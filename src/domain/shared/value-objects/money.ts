@@ -4,6 +4,7 @@ import Decimal from 'decimal.js';
 import { InvalidMoneyError } from '../errors/invalid-money.error';
 import { MoneyOverflowError } from '../errors/money-overflow.error';
 import type { MoneyProps } from './money-props';
+import { CurrencyMismatchError } from '../errors/currency-mismatch.error';
 
 const PreciseDecimal = Decimal.clone({
     precision: 40,
@@ -49,13 +50,7 @@ export class Money {
 
         const decimalAmount = new PreciseDecimal(normalizedAmount);
 
-        if (decimalAmount.greaterThan(MAX_AMOUNT)) {
-            throw new MoneyOverflowError(
-                'Amount exceeds the maximum supported value',
-            );
-        }
-
-        return new Money(decimalAmount, currency);
+        return Money.create(decimalAmount, currency);
     }
 
     static zero(currency: string): Money {
@@ -64,6 +59,32 @@ export class Money {
             currency,
         });
     }
+
+    static create(amount: Decimal, currency: string): Money {
+        if (amount.abs().greaterThan(MAX_AMOUNT)) {
+            throw new MoneyOverflowError(
+                'Amount exceeds the maximum supported value',
+            );
+        }
+        return new Money(amount, currency);
+    }
+
+    private assertSameCurrency(other: Money): void {
+        if (this.currency !== other.currency) {
+            throw new CurrencyMismatchError(
+                `Cannot operate with different currencies: ${this.currency} and ${other.currency}`,
+            );
+        }
+    }
+
+    add(other: Money): Money {
+        this.assertSameCurrency(other);
+
+        const result = this.amount.plus(other.amount);
+        
+        return Money.create(result, this.currency);
+    }
+
     toString(): string {
         const { amount, currency } = this.toJSON();
 
