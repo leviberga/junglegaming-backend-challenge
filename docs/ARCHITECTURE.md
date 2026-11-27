@@ -217,7 +217,7 @@ A comparação e as operações aritméticas entre moedas diferentes são tratad
 
 Valores negativos podem existir como resultados intermediários de operações aritméticas, mas não podem ser criados diretamente pela API pública de construção do `Money`.
 
-O controle para impedir que uma carteira fique com saldo negativo será responsabilidade do domínio da carteira.
+O controle para impedir que uma carteira fique com saldo negativo é responsabilidade do domínio da carteira.
 
 #### Encapsulamento e invariantes
 
@@ -237,6 +237,121 @@ A precisão interna de 40 dígitos não substitui a validação do limite de per
 
 Valores que ultrapassarem esse limite, tanto positivos quanto negativos, devem gerar `MoneyOverflowError`.
 
+### Wallet — Aggregate Root
+
+A `Wallet` é o Aggregate Root responsável pelo saldo e pelas operações financeiras de uma carteira.
+
+Sua implementação mantém o saldo encapsulado e centraliza as regras necessárias para preservar a integridade das movimentações.
+
+#### Criação e recuperação
+
+A abertura de uma carteira ocorre por meio de `Wallet.open()`, recebendo propriedades definidas por `OpenWalletProps`.
+
+A abertura contempla:
+
+- Identificação da carteira e do jogador.
+- Saldo inicial igual a zero ou positivo.
+- Validação dos identificadores e da data de criação.
+- Criação de uma entrada de ledger de abertura quando o saldo inicial é positivo.
+- Inicialização da versão da carteira.
+
+Uma carteira aberta com saldo zero não gera uma movimentação financeira de abertura.
+
+A recuperação de estado persistido é realizada por `Wallet.rehydrate()`, utilizando `WalletProps`.
+
+A recuperação não reaplica as regras de criação, pois representa a reconstrução de um estado previamente persistido.
+
+#### Propriedades
+
+A carteira disponibiliza as seguintes propriedades de leitura:
+
+- `id`
+- `playerId`
+- `balance`
+- `currency`
+- `version`
+- `createdAt`
+- `updatedAt`
+
+A moeda é derivada do saldo atual, evitando manter estado duplicado.
+
+As datas são expostas por cópias, impedindo que alterações externas modifiquem o estado interno da carteira.
+
+#### Operações financeiras
+
+A API disponibiliza:
+
+- `credit()`
+- `debit()`
+
+As movimentações seguem as seguintes regras:
+
+- O valor movimentado deve ser positivo.
+- A moeda da movimentação deve corresponder à moeda da carteira.
+- O débito não pode resultar em saldo negativo.
+- Os identificadores da transação e da entrada do ledger devem ser válidos.
+- A data da movimentação deve ser válida.
+- Uma movimentação válida atualiza o saldo, a versão e a data de modificação.
+- Uma movimentação inválida não deve modificar o estado da carteira.
+
+A operação de movimentação cria uma `WalletLedgerEntry` correspondente, preservando a relação entre a alteração de saldo e seu registro financeiro.
+
+#### Integridade e concorrência
+
+As invariantes financeiras são verificadas dentro do domínio.
+
+Entretanto, a proteção contra concorrência entre diferentes instâncias da aplicação ainda depende de mecanismos transacionais e controle de versão na camada de persistência.
+
+Essas garantias serão implementadas nas próximas fases.
+
+### WalletLedgerEntry — Registro financeiro
+
+`WalletLedgerEntry` representa uma movimentação financeira associada a uma carteira.
+
+O ledger funciona como trilha de auditoria das operações, permitindo reconstruir e verificar as alterações de saldo.
+
+#### Dados registrados
+
+Cada entrada contém:
+
+- Identificador da entrada.
+- Identificador da carteira.
+- Identificador da transação associada.
+- Direção da movimentação (`CREDIT` ou `DEBIT`).
+- Valor movimentado.
+- Saldo anterior.
+- Saldo posterior.
+- Data de criação.
+
+#### Validações
+
+A criação por `WalletLedgerEntry.create()` verifica:
+
+- Identificadores não vazios.
+- Direção válida.
+- Data válida.
+- Valor movimentado positivo.
+- Compatibilidade entre as moedas.
+- Saldos anterior e posterior não negativos.
+- Consistência aritmética entre a movimentação e os saldos.
+
+A verificação aritmética considera a direção:
+
+- `CREDIT`: saldo posterior deve ser igual ao saldo anterior somado ao valor movimentado.
+- `DEBIT`: saldo posterior deve ser igual ao saldo anterior subtraído do valor movimentado.
+
+#### Recuperação e integridade
+
+A recuperação de entradas persistidas ocorre por `WalletLedgerEntry.rehydrate()`.
+
+Assim como na recuperação da carteira, esse método não reaplica as validações de criação.
+
+O método `isBalanced()` permite verificar a integridade do registro recuperado, considerando direção, moedas, valor, saldos e consistência aritmética.
+
+Registros inconsistentes podem ser reconstruídos para posterior identificação, sem que a recuperação seja confundida com uma validação de integridade.
+
+A imutabilidade definitiva dos registros será reforçada posteriormente na camada de persistência.
+
 ## 6. Erros de domínio
 
 Os erros específicos do domínio herdam de `DomainError`.
@@ -248,7 +363,9 @@ domain/shared/errors/
 ├── domain.error.ts
 ├── invalid-money.error.ts
 ├── currency-mismatch.error.ts
-└── money-overflow.error.ts
+├── money-overflow.error.ts
+├── invalid-wallet.error.ts
+└── insufficient-funds.error.ts
 ```
 
 Cada erro possui um código identificador estável:
@@ -258,6 +375,8 @@ Cada erro possui um código identificador estável:
 | `InvalidMoneyError` | `INVALID_MONEY` |
 | `CurrencyMismatchError` | `CURRENCY_MISMATCH` |
 | `MoneyOverflowError` | `MONEY_OVERFLOW` |
+| `InvalidWalletError` | `INVALID_WALLET` |
+| `InsufficientFundsError` | `INSUFFICIENT_FUNDS` |
 
 A hierarquia permite identificar erros de negócio sem acoplar o domínio a exceções HTTP ou mecanismos específicos do NestJS.
 
@@ -267,28 +386,13 @@ O tratamento e o mapeamento desses erros para respostas HTTP ou falhas de proces
 
 As próximas etapas do domínio e da aplicação deverão implementar os seguintes conceitos:
 
-### Wallet
-
-Aggregate Root responsável pelo saldo e pelas operações financeiras de uma carteira.
-
-Deverá garantir invariantes como:
-
-- Impedir saldo negativo.
-- Validar moeda das operações.
-- Coordenar alterações de saldo.
-- Preservar a consistência das operações concorrentes.
-
 ### WagerTransaction
 
 Representa uma operação de aposta e seu ciclo de vida.
 
 Deverá controlar estados e transições válidas, evitando processamento duplicado ou transições inconsistentes.
 
-### WalletLedgerEntry
-
-Representa os registros financeiros imutáveis das movimentações de uma carteira.
-
-O ledger será a trilha de auditoria das operações financeiras, permitindo rastrear alterações de saldo.
+A criação de transações de abertura de carteira deverá possuir um fluxo específico, separado da criação de transações de aposta.
 
 ### Idempotência
 
@@ -328,9 +432,7 @@ O projeto utiliza Bun Test.
 
 Os testes são organizados por responsabilidade, com foco em manter o domínio independente da infraestrutura.
 
-### Testes unitários
-
-Testam regras de negócio isoladamente, sem banco de dados ou serviços externos.
+### Testes unitários — Money
 
 O `Money` possui cobertura para:
 
@@ -349,7 +451,39 @@ O `Money` possui cobertura para:
 - Imutabilidade dos operandos.
 - Serialização e conversão de volta para `Money`.
 
-A suíte atual possui **73 testes passando e nenhum teste falhando**.
+### Testes unitários — Wallet
+
+Os testes da carteira cobrem:
+
+- Abertura com saldo inicial zero ou positivo.
+- Validação dos identificadores e datas.
+- Rejeição de saldo inicial negativo.
+- Exigência de identificadores para abertura com saldo positivo.
+- Criação da movimentação inicial.
+- Recuperação de carteiras persistidas.
+- Exposição das propriedades da carteira.
+- Operações de crédito e débito.
+- Rejeição de valores inválidos.
+- Prevenção de saldo negativo.
+- Validação de compatibilidade de moedas.
+- Preservação do estado em operações inválidas.
+- Atualização de saldo, versão e data de modificação.
+- Detecção de overflow.
+
+### Testes unitários — WalletLedgerEntry
+
+Os testes do ledger cobrem:
+
+- Criação de entradas de crédito e débito.
+- Validação de identificadores e direção.
+- Validação de datas.
+- Rejeição de valores não positivos.
+- Validação de compatibilidade entre moedas.
+- Rejeição de saldos negativos na criação.
+- Consistência aritmética entre saldos e movimentações.
+- Recuperação de registros persistidos.
+- Identificação de registros inconsistentes por `isBalanced()`.
+- Proteção contra alterações externas nas datas.
 
 ### Testes de integração
 
@@ -366,6 +500,10 @@ Os testes do módulo Health utilizam mocks para isolar suas dependências.
 O controller recebe um `HealthService` simulado, enquanto o service recebe um `EntityManager` simulado.
 
 Dessa forma, os testes unitários não precisam de uma conexão real com PostgreSQL.
+
+### Estado atual da suíte
+
+A suíte completa possui **113 testes passando e nenhum teste falhando**.
 
 ## 9. Estado atual do desenvolvimento
 
@@ -398,11 +536,19 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 - [x] Tratamento de overflow.
 - [x] Operações aritméticas do Money.
 - [x] Comparações e igualdade do Money.
-- [x] Testes unitários do Money — 73 testes passando.
-- [ ] Wallet Aggregate Root.
-- [ ] WagerTransaction.
-- [ ] WalletLedgerEntry.
-- [ ] Testes das regras de negócio dos agregados.
+- [x] Testes unitários do Money.
+- [x] `WalletProps` e `OpenWalletProps`.
+- [x] `Wallet` Aggregate Root.
+- [x] Abertura e recuperação de carteiras.
+- [x] Operações de crédito e débito.
+- [x] Validação das invariantes financeiras da carteira.
+- [x] `WalletLedgerEntry`.
+- [x] Recuperação e validação de integridade do ledger.
+- [x] Testes unitários de Wallet e WalletLedgerEntry.
+- [ ] `WagerTransaction`.
+- [ ] Testes das regras de negócio de WagerTransaction.
+
+**Suíte atual: 113 testes passando e nenhum teste falhando.**
 
 ### Próximas fases
 
