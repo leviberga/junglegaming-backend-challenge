@@ -1,3 +1,4 @@
+
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MikroOrmModule } from '@mikro-orm/nestjs';
@@ -7,7 +8,10 @@ import { ReflectMetadataProvider } from '@mikro-orm/decorators/legacy';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { HealthModule } from './health/health.module';
-import { OrmProbe } from './database/entities/orm-probe.entity';
+
+import { WalletEntity } from './infrastructure/persistence/mikro-orm/entities/wallet.entity';
+import { WalletLedgerEntryEntity } from './infrastructure/persistence/mikro-orm/entities/wallet-ledger-entry.entity';
+import { WagerTransactionEntity } from './infrastructure/persistence/mikro-orm/entities/wager-transaction.entity';
 
 @Module({
   imports: [
@@ -25,7 +29,11 @@ import { OrmProbe } from './database/entities/orm-probe.entity';
         user: configService.getOrThrow<string>('DB_USER'),
         password: configService.getOrThrow<string>('DB_PASSWORD'),
 
-        entities: [OrmProbe],
+        entities: [
+          WalletEntity,
+          WalletLedgerEntryEntity,
+          WagerTransactionEntity,
+        ],
         metadataProvider: ReflectMetadataProvider,
       }),
     }),
