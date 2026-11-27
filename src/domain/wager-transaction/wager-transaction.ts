@@ -49,7 +49,7 @@ export class WagerTransaction {
     }
 
     if (
-      !this.requiresReferenceFor(props.kind) &&
+      !this.canReferenceFor(props.kind) &&
       props.referenceExternalTransactionId !== undefined
     ) {
       throw new InvalidWagerTransactionError(
@@ -136,6 +136,10 @@ export class WagerTransaction {
     );
   }
 
+  private static canReferenceFor(kind: WagerTransactionKind): boolean {
+    return kind === WagerTransactionKind.WIN || this.requiresReferenceFor(kind);
+  }
+
   get id(): string {
     return this.props.id;
   }
@@ -178,6 +182,10 @@ export class WagerTransaction {
 
   get money(): Money {
     return this.props.money;
+  }
+
+  get resultBalance(): Money | undefined {
+    return this.props.resultBalance;
   }
 
   get referenceExternalTransactionId(): string | undefined {
@@ -226,6 +234,24 @@ export class WagerTransaction {
     return this.props.payloadHash === payloadHash;
   }
 
+  setResultBalanceSnapshot(balance: Money): void {
+    this.ensurePending();
+
+    if (!balance || balance.isNegative()) {
+      throw new InvalidWagerTransactionError(
+        'Result balance must not be negative',
+      );
+    }
+
+    if (this.props.resultBalance) {
+      throw new InvalidWagerTransactionError(
+        'Result balance snapshot has already been set',
+      );
+    }
+
+    this.props.resultBalance = balance;
+  }
+
   markPendingReference(): void {
     this.ensurePending();
 
@@ -247,9 +273,21 @@ export class WagerTransaction {
       );
     }
 
-    if (!this.requiresReference() && referenceTransactionId !== undefined) {
+    if (
+      !WagerTransaction.canReferenceFor(this.props.kind) &&
+      referenceTransactionId !== undefined
+    ) {
       throw new InvalidWagerTransactionError(
         'This transaction kind cannot have an internal reference',
+      );
+    }
+
+    if (
+      referenceTransactionId !== undefined &&
+      !referenceTransactionId.trim()
+    ) {
+      throw new InvalidWagerTransactionError(
+        'Reference transaction ID cannot be empty',
       );
     }
 
@@ -310,7 +348,15 @@ export class WagerTransaction {
   ): LedgerDirection | undefined {
     switch (this.props.kind) {
       case WagerTransactionKind.OPENING:
+        return LedgerDirection.CREDIT;
+
       case WagerTransactionKind.WIN:
+        if (reference && reference.kind !== WagerTransactionKind.BET) {
+          throw new InvalidWagerTransactionError(
+            'WIN must reference a BET transaction',
+          );
+        }
+
         return LedgerDirection.CREDIT;
 
       case WagerTransactionKind.BET:

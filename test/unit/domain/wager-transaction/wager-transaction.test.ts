@@ -40,6 +40,12 @@ describe('WagerTransaction', () => {
       expect(() => createTransaction(Kind.OPENING)).toThrow();
     });
 
+    it('should allow a WIN to reference an external transaction', () => {
+      const transaction = createTransaction(Kind.WIN, 'external-bet');
+
+      expect(transaction.referenceExternalTransactionId).toBe('external-bet');
+    });
+
     it('should reject zero amounts', () => {
       expect(() =>
         WagerTransaction.create({
@@ -161,6 +167,29 @@ describe('WagerTransaction', () => {
   });
 
   describe('status transitions', () => {
+    it('should store exactly one non-negative result balance snapshot', () => {
+      const transaction = createTransaction();
+      const balance = Money.from({ amount: '25.00', currency: 'BRL' });
+
+      transaction.setResultBalanceSnapshot(balance);
+
+      expect(transaction.resultBalance?.toJSON()).toEqual(balance.toJSON());
+      expect(() =>
+        transaction.setResultBalanceSnapshot(Money.zero('BRL')),
+      ).toThrow();
+    });
+
+    it('should reject a negative result balance snapshot', () => {
+      const transaction = createTransaction();
+      const negativeBalance = Money.zero('BRL').subtract(
+        Money.from({ amount: '1.00', currency: 'BRL' }),
+      );
+
+      expect(() =>
+        transaction.setResultBalanceSnapshot(negativeBalance),
+      ).toThrow();
+    });
+
     it('should mark a transaction as processed', () => {
       const transaction = createTransaction();
 
@@ -239,6 +268,17 @@ describe('WagerTransaction', () => {
       ).toThrow();
     });
 
+    it('should allow a WIN to record its resolved internal reference', () => {
+      const transaction = createTransaction(Kind.WIN, 'external-bet');
+
+      transaction.markProcessed(
+        new Date('2026-01-01T10:01:00.000Z'),
+        'internal-bet-id',
+      );
+
+      expect(transaction.referenceTransactionId).toBe('internal-bet-id');
+    });
+
     it('should reject an internal reference for BET', () => {
       const transaction = createTransaction();
 
@@ -271,6 +311,13 @@ describe('WagerTransaction', () => {
       expect(createTransaction(Kind.WIN).ledgerDirectionFor()).toBe(
         LedgerDirection.CREDIT,
       );
+    });
+
+    it('should reject a WIN reference that is not a BET', () => {
+      const win = createTransaction(Kind.WIN, 'external-refund');
+      const refund = createTransaction(Kind.REFUND, 'external-bet');
+
+      expect(() => win.ledgerDirectionFor(refund)).toThrow();
     });
 
     it('should return undefined for LOSS', () => {

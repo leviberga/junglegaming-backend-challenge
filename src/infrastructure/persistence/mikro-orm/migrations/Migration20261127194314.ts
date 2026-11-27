@@ -1,4 +1,3 @@
-
 import { Migration } from '@mikro-orm/migrations';
 
 export class Migration20261127194314 extends Migration {

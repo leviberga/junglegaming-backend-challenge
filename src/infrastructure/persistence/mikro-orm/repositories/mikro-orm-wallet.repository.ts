@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { LockMode } from '@mikro-orm/core';
 import { EntityManager } from '@mikro-orm/postgresql';
 
 import type { WalletRepository } from '../../../../application/ports/repositories/wallet.repository';
@@ -15,6 +16,16 @@ export class MikroOrmWalletRepository implements WalletRepository {
 
   async findById(id: string): Promise<Wallet | null> {
     const entity = await this.em.findOne(WalletEntity, { id });
+
+    return entity ? this.toDomain(entity) : null;
+  }
+
+  async findByIdForUpdate(id: string): Promise<Wallet | null> {
+    const entity = await this.em.findOne(
+      WalletEntity,
+      { id },
+      { lockMode: LockMode.PESSIMISTIC_WRITE },
+    );
 
     return entity ? this.toDomain(entity) : null;
   }

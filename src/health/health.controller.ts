@@ -3,15 +3,15 @@ import { HealthService } from './health.service';
 
 @Controller('health')
 export class HealthController {
-    constructor(private readonly healthService: HealthService) {}
-    
-    @Get('live')
-    live() {
-        return this.healthService.live();
-    }
+  constructor(private readonly healthService: HealthService) {}
 
-    @Get('database')
-    database() {
-        return this.healthService.database();
-    }
+  @Get('live')
+  live() {
+    return this.healthService.live();
+  }
+
+  @Get('database')
+  database() {
+    return this.healthService.database();
+  }
 }

@@ -2,6 +2,8 @@ import { Inject, Injectable } from '@nestjs/common';
 import { EntityManager } from '@mikro-orm/postgresql';
 
 import type { WagerTransactionRepository } from '../../../../application/ports/repositories/wager-transaction.repository';
+import { WagerTransactionKind } from '../../../../domain/wager-transaction/wager-transaction-kind';
+import { WagerTransactionStatus } from '../../../../domain/wager-transaction/wager-transaction-status';
 import { Money } from '../../../../domain/shared/value-objects/money';
 import { WagerTransaction } from '../../../../domain/wager-transaction/wager-transaction';
 import type { WagerTransactionProps } from '../../../../domain/wager-transaction/wager-transaction-props';
@@ -32,6 +34,18 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
     return entity ? this.toDomain(entity) : null;
   }
 
+  async findByWalletIdAndExternalTransactionId(
+    walletId: string,
+    externalTransactionId: string,
+  ): Promise<WagerTransaction[]> {
+    const entities = await this.em.find(WagerTransactionEntity, {
+      walletId,
+      externalTransactionId,
+    });
+
+    return entities.map((entity) => this.toDomain(entity));
+  }
+
   async findByProviderIdAndIdempotencyKey(
     providerId: string,
     idempotencyKey: string,
@@ -42,6 +56,19 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
     });
 
     return entity ? this.toDomain(entity) : null;
+  }
+
+  async hasProcessedReversal(
+    referenceTransactionId: string,
+    kinds: readonly WagerTransactionKind[],
+  ): Promise<boolean> {
+    const entity = await this.em.findOne(WagerTransactionEntity, {
+      referenceTransactionId,
+      kind: { $in: [...kinds] },
+      status: WagerTransactionStatus.PROCESSED,
+    });
+
+    return entity !== null;
   }
 
   async save(transaction: WagerTransaction): Promise<void> {
@@ -67,6 +94,8 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
         transaction.referenceExternalTransactionId,
       referenceTransactionId: transaction.referenceTransactionId,
       failureCode: transaction.failureCode,
+      resultBalanceAmount: transaction.resultBalance?.toJSON().amount ?? null,
+      resultBalanceCurrency: transaction.resultBalance?.currency ?? null,
       createdAt: transaction.createdAt,
       processedAt: transaction.processedAt,
     };
@@ -81,6 +110,19 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
   }
 
   private toDomain(entity: WagerTransactionEntity): WagerTransaction {
+    const hasResultBalanceAmount =
+      entity.resultBalanceAmount !== undefined &&
+      entity.resultBalanceAmount !== null;
+    const hasResultBalanceCurrency =
+      entity.resultBalanceCurrency !== undefined &&
+      entity.resultBalanceCurrency !== null;
+
+    if (hasResultBalanceAmount !== hasResultBalanceCurrency) {
+      throw new Error(
+        `Wager transaction ${entity.id} has an incomplete result balance snapshot`,
+      );
+    }
+
     const props: WagerTransactionProps = {
       id: entity.id,
       providerId: entity.providerId,
@@ -97,6 +139,12 @@ export class MikroOrmWagerTransactionRepository implements WagerTransactionRepos
         amount: entity.amount,
         currency: entity.currency,
       }),
+      resultBalance: hasResultBalanceAmount
+        ? Money.from({
+            amount: entity.resultBalanceAmount!,
+            currency: entity.resultBalanceCurrency!,
+          })
+        : undefined,
       referenceExternalTransactionId: entity.referenceExternalTransactionId,
       referenceTransactionId: entity.referenceTransactionId,
       failureCode: entity.failureCode,

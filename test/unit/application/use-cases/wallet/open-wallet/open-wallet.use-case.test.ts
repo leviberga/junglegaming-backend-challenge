@@ -103,8 +103,14 @@ function createHarness(options: HarnessOptions = {}) {
     async findByProviderIdAndExternalTransactionId() {
       return null;
     },
+    async findByWalletIdAndExternalTransactionId() {
+      return [];
+    },
     async findByProviderIdAndIdempotencyKey() {
       return null;
+    },
+    async hasProcessedReversal() {
+      return false;
     },
     async save(transaction) {
       if (!pendingWrites) {

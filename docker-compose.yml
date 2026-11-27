@@ -1,4 +1,3 @@
-
 services:
   postgres:
     image: postgres:17-alpine
@@ -9,7 +8,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
     ports:
-      - "${POSTGRES_PORT}:5432"
+      - '${POSTGRES_PORT}:5432'
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -31,7 +30,7 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
     ports:
-      - "${LOCALSTACK_PORT}:4566"
+      - '${LOCALSTACK_PORT}:4566'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:

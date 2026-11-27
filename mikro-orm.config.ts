@@ -1,4 +1,3 @@
-
 import 'dotenv/config';
 
 import { defineConfig } from '@mikro-orm/postgresql';
@@ -15,11 +14,7 @@ export default defineConfig({
   user: process.env.DB_USER,
   password: process.env.DB_PASSWORD,
 
-  entities: [
-    WalletEntity,
-    WalletLedgerEntryEntity,
-    WagerTransactionEntity,
-  ],
+  entities: [WalletEntity, WalletLedgerEntryEntity, WagerTransactionEntity],
 
   metadataProvider: ReflectMetadataProvider,
 

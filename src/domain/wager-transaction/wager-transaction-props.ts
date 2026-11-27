@@ -14,6 +14,7 @@ export interface WagerTransactionProps {
   gameId: string;
   kind: WagerTransactionKind;
   money: Money;
+  resultBalance?: Money;
   referenceExternalTransactionId?: string;
   status: WagerTransactionStatus;
   referenceTransactionId?: string;

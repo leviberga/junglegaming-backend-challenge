@@ -300,9 +300,7 @@ A operação de movimentação cria uma `WalletLedgerEntry` correspondente, pres
 
 As invariantes financeiras são verificadas dentro do domínio.
 
-Entretanto, a proteção contra concorrência entre diferentes instâncias da aplicação ainda depende de mecanismos transacionais e controle de versão na camada de persistência.
-
-Essas garantias serão implementadas nas próximas fases.
+No processamento de apostas, a camada de persistência protege alterações concorrentes entre instâncias com lock pessimista (`SELECT ... FOR UPDATE`) na linha da wallet, dentro da transação PostgreSQL. Os detalhes estão documentados na etapa A1 abaixo.
 
 ### WalletLedgerEntry — Registro financeiro
 
@@ -387,7 +385,7 @@ O tratamento e o mapeamento desses erros para respostas HTTP ou falhas de proces
 
 ## 7. Integridade financeira e processamento distribuído
 
-As próximas etapas do domínio e da aplicação deverão implementar os seguintes conceitos:
+Esta seção registra os componentes já implementados e as garantias previstas para as próximas etapas.
 
 ### WagerTransaction
 
@@ -395,17 +393,40 @@ As próximas etapas do domínio e da aplicação deverão implementar os seguint
 
 As transições permitidas são `PENDING → PENDING_REFERENCE`, `PENDING → PROCESSED | REJECTED | FAILED` e `PENDING_REFERENCE → PROCESSED | REJECTED | FAILED`. Os três últimos estados são terminais; tentar alterá-los lança `InvalidTransactionStateError`.
 
-`REFUND` e `ROLLBACK` exigem referência externa e registram a referência interna ao serem processadas. `ledgerDirectionFor()` define a direção financeira conforme o tipo e a transação referenciada; `LOSS` não altera saldo.
+`REFUND` e `ROLLBACK` exigem referência externa e registram a referência interna ao serem processadas. `WIN` pode referenciar uma aposta e registra essa relação quando válida. `ledgerDirectionFor()` define a direção financeira conforme o tipo e a transação referenciada; `LOSS` não altera saldo. O agregado também guarda o snapshot imutável do saldo resultante usado para responder replays idempotentes.
 
-### Idempotência
+### OpenWalletUseCase
 
-Operações financeiras devem ser idempotentes.
+O caso de uso valida o `playerId` como UUID e cria o `Money` antes de iniciar uma transação. Dentro de `TransactionManager.runInTransaction()`, verifica se já existe uma carteira para o jogador e a moeda e persiste a nova carteira.
 
-Uma mesma solicitação não pode produzir múltiplas movimentações financeiras quando for recebida ou processada repetidamente.
+Saldo inicial zero gera somente a carteira. Saldo inicial positivo também gera uma transação interna `OPENING`, marcada como `PROCESSED`, e uma entrada `CREDIT` no ledger. As três gravações participam da mesma transação PostgreSQL, implementada por `EntityManager.transactional()` do MikroORM. O caso de uso faz flush da carteira antes da transação e da transação antes do ledger para respeitar as foreign keys; esses flushes não confirmam a transação. Falhas são propagadas para provocar rollback.
 
-A estratégia deverá utilizar persistência de chaves de idempotência e validação de payloads.
+A unicidade de `(playerId, currency)` também é garantida pelo índice único `uq_wallets_player_currency`, protegendo contra criações concorrentes em instâncias diferentes. O `OpenWalletModule` conecta o caso de uso aos repositórios e ao transaction manager e é importado pelo `AppModule`.
 
-Valores monetários deverão ser normalizados antes da geração de hashes de payload. Assim, representações equivalentes como `25`, `25.0` e `25.00` não serão interpretadas como operações diferentes.
+### Processamento síncrono e idempotência — A1
+
+O caso de uso processa apostas de forma síncrona e sem dependência de HTTP ou mensageria. Valida a entrada, proíbe `OPENING` externo, cria o agregado e calcula um SHA-256 sobre JSON com chaves em ordem fixa. O hash inclui todos os campos de negócio e valores `Money` normalizados, mas exclui a chave de idempotência.
+
+`ProcessWagerTransactionModule` registra o caso de uso com os repositórios e o transaction manager da persistência MikroORM e é importado pelo `AppModule`.
+
+Dentro de uma única transação PostgreSQL, o caso de uso consulta duplicidades por `(providerId, idempotencyKey)` e `(providerId, externalTransactionId)`, bloqueia a wallet com `PESSIMISTIC_WRITE` e repete as consultas após obter o lock. O lock por `walletId` serializa operações da mesma carteira sem bloquear carteiras distintas. As constraints únicas existentes continuam sendo a proteção final para solicitações concorrentes com identidade igual em wallets diferentes.
+
+Uma chave reutilizada com payload diferente gera `IDEMPOTENCY_CONFLICT`; um `externalTransactionId` com payload diferente gera `EXTERNAL_TRANSACTION_CONFLICT`. Se uma constraint única vencer uma corrida, a transação perdedora é revertida antes de iniciar uma nova transação de leitura. Nunca se consulta dentro de uma transação PostgreSQL que já foi abortada. Replays devolvem o status e o snapshot do saldo persistidos originalmente, não o saldo atual da wallet.
+
+O fluxo aplica estas regras:
+
+- `BET` debita e é rejeitada com `INSUFFICIENT_FUNDS` quando não há saldo.
+- `WIN` credita e pode referenciar uma `BET` processada.
+- `LOSS` é registrado como processado sem ledger, alteração de saldo ou incremento da versão.
+- `REFUND` credita uma `BET` processada; `ROLLBACK` inverte `BET`, `WIN` ou `REFUND`. Ambos exigem valor igual ao da referência. Uma `BET` aceita no máximo uma reversão direta processada entre `REFUND` e `ROLLBACK`; um `ROLLBACK` que referencia o próprio `REFUND` continua permitido. O lock pessimista da wallet serializa as operações e um índice único parcial no PostgreSQL reforça a exclusividade.
+- Referências são resolvidas por provider e ID externo. Ausência de referência obrigatória persiste `PENDING_REFERENCE`; uma referência encontrada, mas inválida, é registrada como `REJECTED`.
+- Divergência de jogador/moeda da wallet, referência inválida, overflow e insuficiência em `ROLLBACK` são rejeições auditáveis com códigos estáveis.
+
+O snapshot `resultBalanceAmount`/`resultBalanceCurrency` já existente no schema armazena o saldo observado após a operação (ou o saldo inalterado em rejeições e pendências). Wallet, transação e ledger são gravados atomicamente. Um flush intermediário insere a transação antes do ledger para respeitar a foreign key, sem confirmar a transação SQL.
+
+Os códigos de rejeição definidos em `WagerTransactionFailureCode` são `INSUFFICIENT_FUNDS`, `ROLLBACK_INSUFFICIENT_FUNDS`, `MONEY_OVERFLOW`, `WALLET_PLAYER_MISMATCH`, `CURRENCY_MISMATCH`, `INVALID_REFERENCE`, `REFERENCE_NOT_PROCESSED`, `REFERENCE_CONTEXT_MISMATCH`, `REFERENCE_AMOUNT_MISMATCH` e `REFERENCE_ALREADY_REVERSED`.
+
+**Fora do escopo de A1:** endpoints HTTP, Inbox/Outbox, SQS, retries/worker de `PENDING_REFERENCE`, observabilidade e política de DLQ. Uma repetição idempotente de uma operação ainda pendente retorna o estado pendente original; a retomada do processamento pertence à etapa de worker.
 
 ### Inbox e Outbox
 
@@ -490,11 +511,11 @@ Os testes do ledger cobrem:
 
 ### Testes de integração
 
-Serão utilizados para validar componentes que dependem de infraestrutura, especialmente persistência e mensageria.
+Os testes PostgreSQL de A1 validam o lock concorrente com duas apostas disputando saldo, replay idempotente concorrente, recuperação de conflito de unicidade após rollback e rollback integral quando a gravação do ledger falha depois do flush da wallet e da transação.
 
 ### Testes de concorrência e idempotência
 
-Deverão validar cenários com múltiplas solicitações simultâneas, reprocessamento de mensagens e consistência do saldo.
+Os testes unitários de A1 cobrem as regras de débito/crédito, `LOSS`, referências, reversões, snapshot, conflitos de payload, normalização monetária, códigos de rejeição e rollback simulado. Os cenários com várias conexões são exercitados pelos testes PostgreSQL de integração; testes de SQS e redelivery permanecem para uma etapa posterior.
 
 ### Testes do módulo Health
 
@@ -506,7 +527,7 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 
 ### Estado atual da suíte
 
-A suíte completa possui **149 testes passando e nenhum teste falhando**.
+A suíte completa possui **182 testes passando e nenhum teste falhando**.
 
 ## 9. Estado atual do desenvolvimento
 
@@ -528,7 +549,7 @@ A suíte completa possui **149 testes passando e nenhum teste falhando**.
 
 ### Fase 2 — Domínio puro
 
-**Em andamento.**
+**Concluída.**
 
 - [x] Hierarquia inicial de erros de domínio.
 - [x] `MoneyProps`.
@@ -551,19 +572,42 @@ A suíte completa possui **149 testes passando e nenhum teste falhando**.
 - [x] `WagerTransaction` e transições de estado.
 - [x] Testes das regras de negócio de WagerTransaction.
 
-**Suíte atual: 149 testes passando e nenhum teste falhando.**
+**Ao fim desta fase: 155 testes passando e nenhum teste falhando.**
+
+### Fase 3 — Caso de uso Open Wallet
+
+**Concluída.**
+
+- [x] Validação de entrada e prevenção de carteira duplicada.
+- [x] Abertura com saldo zero e saldo positivo.
+- [x] Transação `OPENING` e lançamento `CREDIT` atômicos com a carteira.
+- [x] Registro do caso de uso e das dependências no módulo NestJS.
+- [x] Testes de sucesso, duplicidade e rollback em falhas de persistência.
+
+**Ao fim desta fase: 155 testes passando e nenhum teste falhando.**
+
+### Fase 4 — Processamento financeiro síncrono (A1)
+
+**Concluída.**
+
+- [x] Processamento de BET, WIN, LOSS, REFUND e ROLLBACK em caso de uso único.
+- [x] Lock pessimista por wallet e revalidação de idempotência após o lock.
+- [x] Hash SHA-256 canônico, replay com snapshot original e conflitos explícitos.
+- [x] Referências, exclusividade de reversões diretas de `BET`, rejeições auditáveis e `PENDING_REFERENCE`.
+- [x] Persistência atômica de wallet, transação e ledger.
+- [x] Testes unitários e integração PostgreSQL para concorrência, idempotência e rollback.
+- [x] Documentação das decisões e dos limites desta etapa.
+
+**Suíte atual: 182 testes passando e nenhum teste falhando.**
 
 ### Próximas fases
 
-- Implementação dos casos de uso.
-- Persistência das entidades e mapeamentos do MikroORM.
-- Concorrência e integridade transacional.
-- Idempotência persistente.
+- API HTTP e mapeamento consistente de erros para respostas.
+- Worker e retries de transações `PENDING_REFERENCE`.
 - Inbox e Outbox.
 - Integração com SQS.
-- Workers e processamento assíncrono.
-- Retries e DLQ.
-- Testes de integração, concorrência e resiliência.
+- DLQ e política de retentativas de mensagens.
+- Reconciliação e consultas.
 - Observabilidade.
 
 ## 10. Princípios de implementação

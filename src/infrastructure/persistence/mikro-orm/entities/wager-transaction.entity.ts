@@ -1,4 +1,3 @@
-
 import {
   Entity,
   PrimaryKey,
@@ -15,6 +14,12 @@ import {
 @Unique({
   name: 'uq_wager_provider_idempotency_key',
   properties: ['providerId', 'idempotencyKey'],
+})
+@Unique({
+  name: 'uq_wager_single_processed_reversal',
+  properties: ['referenceTransactionId'],
+  where:
+    '"reference_transaction_id" is not null and "status" = \'PROCESSED\' and "kind" in (\'REFUND\', \'ROLLBACK\')',
 })
 @Index({
   name: 'idx_wager_reference_external',
