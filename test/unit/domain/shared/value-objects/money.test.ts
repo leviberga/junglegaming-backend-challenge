@@ -236,4 +236,118 @@ describe('Money', () => {
         expect(second.toJSON()).toEqual(secondSnapshot);
     });
 });
+    describe('subtract', () => {
+    it('should subtract two money values', () => {
+        const first = Money.from({ amount: '100.00', currency: 'BRL' });
+        const second = Money.from({ amount: '30.00', currency: 'BRL' });
+
+        expect(first.subtract(second).toJSON().amount).toBe('70.00');
+    });
+
+    it('should allow negative results', () => {
+        const first = Money.from({ amount: '100.00', currency: 'BRL' });
+        const second = Money.from({ amount: '150.00', currency: 'BRL' });
+
+        const result = first.subtract(second);
+
+        expect(result.toJSON().amount).toBe('-50.00');
+        expect(result.isNegative()).toBe(true);
+    });
+
+    it('should return zero when subtracting equal values', () => {
+        const money = Money.from({ amount: '100.00', currency: 'BRL' });
+
+        expect(money.subtract(money).toJSON().amount).toBe('0.00');
+    });
+
+    it('should return the same value when subtracting zero', () => {
+        const money = Money.from({ amount: '100.00', currency: 'BRL' });
+
+        expect(money.subtract(Money.zero('BRL')).toJSON().amount)
+            .toBe('100.00');
+    });
+
+    it('should preserve decimal precision', () => {
+        const first = Money.from({ amount: '0.30', currency: 'BRL' });
+        const second = Money.from({ amount: '0.10', currency: 'BRL' });
+
+        expect(first.subtract(second).toJSON().amount).toBe('0.20');
+
+        const third = Money.from({ amount: '1.00', currency: 'BRL' });
+        const fourth = Money.from({ amount: '0.99', currency: 'BRL' });
+
+        expect(third.subtract(fourth).toJSON().amount).toBe('0.01');
+    });
+
+    it('should allow subtracting from an already negative value', () => {
+        const first = Money.from({ amount: '100.00', currency: 'BRL' });
+        const second = Money.from({ amount: '150.00', currency: 'BRL' });
+        const third = Money.from({ amount: '10.00', currency: 'BRL' });
+
+        const result = first.subtract(second).subtract(third);
+
+        expect(result.toJSON().amount).toBe('-60.00');
+    });
+
+    it('should reject different currencies', () => {
+        const first = Money.from({ amount: '10.00', currency: 'BRL' });
+        const second = Money.from({ amount: '10.00', currency: 'USD' });
+
+        expect(() => first.subtract(second)).toThrow(CurrencyMismatchError);
+    });
+
+    it('should check currency before calculating the result', () => {
+        const first = Money.from({
+            amount: '99999999999999999.99',
+            currency: 'BRL',
+        });
+
+        const second = Money.from({
+            amount: '99999999999999999.99',
+            currency: 'USD',
+        });
+
+        expect(() => first.subtract(second)).toThrow(CurrencyMismatchError);
+    });
+
+    it('should allow the negative maximum supported amount', () => {
+        const zero = Money.zero('BRL');
+        const maximum = Money.from({
+            amount: '99999999999999999.99',
+            currency: 'BRL',
+        });
+
+        expect(zero.subtract(maximum).toJSON().amount)
+            .toBe('-99999999999999999.99');
+    });
+
+    it('should reject results below the negative maximum', () => {
+        const zero = Money.zero('BRL');
+        const maximum = Money.from({
+            amount: '99999999999999999.99',
+            currency: 'BRL',
+        });
+
+        const negativeMaximum = zero.subtract(maximum);
+        const cent = Money.from({ amount: '0.01', currency: 'BRL' });
+
+        expect(() => negativeMaximum.subtract(cent))
+            .toThrow(MoneyOverflowError);
+    });
+
+    it('should not mutate the original operands', () => {
+        const first = Money.from({ amount: '100.00', currency: 'BRL' });
+        const second = Money.from({ amount: '150.00', currency: 'BRL' });
+
+        const firstSnapshot = first.toJSON();
+        const secondSnapshot = second.toJSON();
+
+        const result = first.subtract(second);
+
+        expect(first.toJSON()).toEqual(firstSnapshot);
+        expect(second.toJSON()).toEqual(secondSnapshot);
+        expect(result).not.toBe(first);
+        expect(result).not.toBe(second);
+    });
+});
 });

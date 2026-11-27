@@ -81,8 +81,20 @@ export class Money {
         this.assertSameCurrency(other);
 
         const result = this.amount.plus(other.amount);
-        
+
         return Money.create(result, this.currency);
+    }
+
+    subtract(other: Money): Money {
+        this.assertSameCurrency(other);
+        
+        const result = this.amount.minus(other.amount);
+
+        return Money.create(result, this.currency);
+    }
+
+    isNegative(): boolean {
+        return this.amount.isNegative();
     }
 
     toString(): string {
