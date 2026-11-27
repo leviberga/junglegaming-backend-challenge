@@ -149,4 +149,34 @@ describe('Money', () => {
             ).toThrow(MoneyOverflowError);
         });
     });
+    describe('zero', () => {
+    it('should create a zero money value for the given currency', () => {
+        const money = Money.zero('BRL');
+
+        expect(money.toJSON()).toEqual({
+            amount: '0.00',
+            currency: 'BRL',
+        });
+    });
+
+    it('should reject invalid currency codes', () => {
+        expect(() => Money.zero('brl')).toThrow(InvalidMoneyError);
+    });
+});
+describe('toString', () => {
+    it('should return the amount and currency', () => {
+        const money = Money.from({
+            amount: '25',
+            currency: 'BRL',
+        });
+
+        expect(money.toString()).toBe('25.00 BRL');
+    });
+
+    it('should return zero with two decimal places', () => {
+        const money = Money.zero('USD');
+
+        expect(money.toString()).toBe('0.00 USD');
+    });
+});
 });

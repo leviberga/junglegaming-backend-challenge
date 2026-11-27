@@ -58,6 +58,18 @@ export class Money {
         return new Money(decimalAmount, currency);
     }
 
+    static zero(currency: string): Money {
+        return Money.from({
+            amount: '0',
+            currency,
+        });
+    }
+    toString(): string {
+        const { amount, currency } = this.toJSON();
+
+        return `${amount} ${currency}`;
+    }
+
     toJSON(): { amount: string; currency: string } {
         return {
             amount: this.amount.isZero()
