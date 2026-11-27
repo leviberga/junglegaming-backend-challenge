@@ -1,14 +1,15 @@
-
 import { describe, expect, it } from 'bun:test';
 import { Money } from '../../../../src/domain/shared/value-objects/money';
 import { WagerTransaction } from '../../../../src/domain/wager-transaction/wager-transaction';
 import { WagerTransactionKind as Kind } from '../../../../src/domain/wager-transaction/wager-transaction-kind';
 import { WagerTransactionStatus as Status } from '../../../../src/domain/wager-transaction/wager-transaction-status';
 import { LedgerDirection } from '../../../../src/domain/wager-transaction/ledger-direction';
+import { InvalidTransactionStateError } from '../../../../src/domain/wager-transaction/invalid-transaction-state.error';
 
 function createTransaction(
   kind: Kind = Kind.BET,
   referenceExternalTransactionId?: string,
+  createdAt = new Date('2026-01-01T10:00:00.000Z'),
 ) {
   return WagerTransaction.create({
     id: 'transaction-1',
@@ -23,7 +24,7 @@ function createTransaction(
     kind,
     money: Money.from({ amount: '10.00', currency: 'BRL' }),
     referenceExternalTransactionId,
-    createdAt: new Date('2026-01-01T10:00:00.000Z'),
+    createdAt,
   });
 }
 
@@ -66,76 +67,110 @@ describe('WagerTransaction', () => {
       expect(() => createTransaction(Kind.ROLLBACK)).toThrow();
     });
 
+    it('should reject a blank external reference', () => {
+      expect(() => createTransaction(Kind.REFUND, '   ')).toThrow();
+    });
+
     it('should reject references for BET', () => {
-      expect(() =>
-        createTransaction(Kind.BET, 'external-reference'),
-      ).toThrow();
+      expect(() => createTransaction(Kind.BET, 'external-reference')).toThrow();
     });
 
     it('should accept a REFUND with a reference', () => {
-      const transaction = createTransaction(
-        Kind.REFUND,
-        'external-bet',
-      );
+      const transaction = createTransaction(Kind.REFUND, 'external-bet');
 
       expect(transaction.requiresReference()).toBe(true);
     });
     it('should create an OPENING transaction through the internal factory', () => {
-  const transaction = WagerTransaction.createOpening({
-    id: 'opening-1',
-    providerId: 'internal',
-    externalTransactionId: 'opening-external-1',
-    idempotencyKey: 'opening-key-1',
-    payloadHash: 'opening-hash-1',
-    walletId: 'wallet-1',
-    playerId: 'player-1',
-    roundId: 'opening-round',
-    gameId: 'opening-game',
-    kind: Kind.OPENING,
-    money: Money.from({ amount: '100.00', currency: 'BRL' }),
-    createdAt: new Date('2026-01-01T10:00:00.000Z'),
-  });
+      const transaction = WagerTransaction.createOpening({
+        id: 'opening-1',
+        providerId: 'internal',
+        externalTransactionId: 'opening-external-1',
+        idempotencyKey: 'opening-key-1',
+        payloadHash: 'opening-hash-1',
+        walletId: 'wallet-1',
+        playerId: 'player-1',
+        roundId: 'opening-round',
+        gameId: 'opening-game',
+        kind: Kind.OPENING,
+        money: Money.from({ amount: '100.00', currency: 'BRL' }),
+        createdAt: new Date('2026-01-01T10:00:00.000Z'),
+      });
 
-  expect(transaction.kind).toBe(Kind.OPENING);
-  expect(transaction.status).toBe(Status.PENDING);
-});
+      expect(transaction.kind).toBe(Kind.OPENING);
+      expect(transaction.status).toBe(Status.PENDING);
+    });
 
-it('should reject non-OPENING transactions through the internal factory', () => {
-  expect(() =>
-    WagerTransaction.createOpening({
-      id: 'transaction-1',
-      providerId: 'provider-1',
-      externalTransactionId: 'external-1',
-      idempotencyKey: 'key-1',
-      payloadHash: 'hash-1',
-      walletId: 'wallet-1',
-      playerId: 'player-1',
-      roundId: 'round-1',
-      gameId: 'game-1',
-      kind: Kind.BET,
-      money: Money.from({ amount: '10.00', currency: 'BRL' }),
-      createdAt: new Date(),
-    }),
-  ).toThrow();
-});
+    it('should reject non-OPENING transactions through the internal factory', () => {
+      expect(() =>
+        WagerTransaction.createOpening({
+          id: 'transaction-1',
+          providerId: 'provider-1',
+          externalTransactionId: 'external-1',
+          idempotencyKey: 'key-1',
+          payloadHash: 'hash-1',
+          walletId: 'wallet-1',
+          playerId: 'player-1',
+          roundId: 'round-1',
+          gameId: 'game-1',
+          kind: Kind.BET,
+          money: Money.from({ amount: '10.00', currency: 'BRL' }),
+          createdAt: new Date(),
+        }),
+      ).toThrow();
+    });
+
+    it('should not retain a mutable creation date supplied by the caller', () => {
+      const createdAt = new Date('2026-01-01T10:00:00.000Z');
+      const transaction = createTransaction(Kind.BET, undefined, createdAt);
+
+      createdAt.setFullYear(2025);
+
+      expect(transaction.createdAt).toEqual(
+        new Date('2026-01-01T10:00:00.000Z'),
+      );
+    });
+
+    it('should snapshot rehydrated state', () => {
+      const original = createTransaction();
+      const state = {
+        id: original.id,
+        providerId: original.providerId,
+        externalTransactionId: original.externalTransactionId,
+        idempotencyKey: original.idempotencyKey,
+        payloadHash: original.payloadHash,
+        walletId: original.walletId,
+        playerId: original.playerId,
+        roundId: original.roundId,
+        gameId: original.gameId,
+        kind: original.kind,
+        money: original.money,
+        referenceExternalTransactionId: original.referenceExternalTransactionId,
+        status: original.status,
+        createdAt: original.createdAt,
+      };
+      const rehydrated = WagerTransaction.rehydrate(state);
+
+      state.status = Status.REJECTED;
+      state.createdAt.setFullYear(2025);
+
+      expect(rehydrated.status).toBe(Status.PENDING);
+      expect(rehydrated.createdAt).toEqual(
+        new Date('2026-01-01T10:00:00.000Z'),
+      );
+    });
   });
 
   describe('status transitions', () => {
     it('should mark a transaction as processed', () => {
       const transaction = createTransaction();
 
-      transaction.markProcessed(
-        new Date('2026-01-01T10:01:00.000Z'),
-      );
+      transaction.markProcessed(new Date('2026-01-01T10:01:00.000Z'));
 
       expect(transaction.status).toBe(Status.PROCESSED);
     });
 
     it('should mark a transaction as pending reference', () => {
-      const transaction = createTransaction(
-        Kind.REFUND,
-        'external-bet',
-      );
+      const transaction = createTransaction(Kind.REFUND, 'external-bet');
 
       transaction.markPendingReference();
 
@@ -143,10 +178,7 @@ it('should reject non-OPENING transactions through the internal factory', () => 
     });
 
     it('should process a referenced transaction', () => {
-      const transaction = createTransaction(
-        Kind.REFUND,
-        'external-bet',
-      );
+      const transaction = createTransaction(Kind.REFUND, 'external-bet');
 
       transaction.markPendingReference();
       transaction.markProcessed(
@@ -155,9 +187,7 @@ it('should reject non-OPENING transactions through the internal factory', () => 
       );
 
       expect(transaction.status).toBe(Status.PROCESSED);
-      expect(transaction.referenceTransactionId).toBe(
-        'internal-bet-id',
-      );
+      expect(transaction.referenceTransactionId).toBe('internal-bet-id');
     });
 
     it('should reject a transaction', () => {
@@ -182,106 +212,119 @@ it('should reject non-OPENING transactions through the internal factory', () => 
 
       transaction.reject('INVALID');
 
-      expect(() =>
-        transaction.markProcessed(new Date()),
-      ).toThrow();
+      expect(() => transaction.markProcessed(new Date())).toThrow();
     });
 
     it('should reject processing before creation date', () => {
       const transaction = createTransaction();
 
       expect(() =>
-        transaction.markProcessed(
-          new Date('2025-12-31T10:00:00.000Z'),
-        ),
+        transaction.markProcessed(new Date('2025-12-31T10:00:00.000Z')),
       ).toThrow();
     });
 
     it('should require an internal reference when processing REFUND', () => {
-      const transaction = createTransaction(
-        Kind.REFUND,
-        'external-bet',
-      );
+      const transaction = createTransaction(Kind.REFUND, 'external-bet');
+
+      expect(() =>
+        transaction.markProcessed(new Date('2026-01-01T10:01:00.000Z')),
+      ).toThrow();
+    });
+
+    it('should reject a blank internal reference when processing REFUND', () => {
+      const transaction = createTransaction(Kind.REFUND, 'external-bet');
+
+      expect(() =>
+        transaction.markProcessed(new Date('2026-01-01T10:01:00.000Z'), '   '),
+      ).toThrow();
+    });
+
+    it('should reject an internal reference for BET', () => {
+      const transaction = createTransaction();
 
       expect(() =>
         transaction.markProcessed(
           new Date('2026-01-01T10:01:00.000Z'),
+          'internal-reference',
         ),
       ).toThrow();
     });
+
+    it('should report terminal-state transitions with a dedicated domain error', () => {
+      const transaction = createTransaction();
+      transaction.reject('INVALID');
+
+      expect(() => transaction.fail('INTERNAL_ERROR')).toThrow(
+        InvalidTransactionStateError,
+      );
+    });
   });
 
-  
-describe('ledger direction', () => {
-  it('should return DEBIT for BET', () => {
-    expect(createTransaction(Kind.BET).ledgerDirectionFor())
-      .toBe(LedgerDirection.DEBIT);
+  describe('ledger direction', () => {
+    it('should return DEBIT for BET', () => {
+      expect(createTransaction(Kind.BET).ledgerDirectionFor()).toBe(
+        LedgerDirection.DEBIT,
+      );
+    });
+
+    it('should return CREDIT for WIN', () => {
+      expect(createTransaction(Kind.WIN).ledgerDirectionFor()).toBe(
+        LedgerDirection.CREDIT,
+      );
+    });
+
+    it('should return undefined for LOSS', () => {
+      expect(createTransaction(Kind.LOSS).ledgerDirectionFor()).toBeUndefined();
+    });
+
+    it('should return CREDIT for REFUND referencing BET', () => {
+      const refund = createTransaction(Kind.REFUND, 'external-bet');
+      const bet = createTransaction(Kind.BET);
+
+      expect(refund.ledgerDirectionFor(bet)).toBe(LedgerDirection.CREDIT);
+    });
+
+    it('should reject REFUND referencing WIN', () => {
+      const refund = createTransaction(Kind.REFUND, 'external-win');
+      const win = createTransaction(Kind.WIN);
+
+      expect(() => refund.ledgerDirectionFor(win)).toThrow();
+    });
+
+    it('should return CREDIT for ROLLBACK referencing BET', () => {
+      const rollback = createTransaction(Kind.ROLLBACK, 'external-bet');
+      const bet = createTransaction(Kind.BET);
+
+      expect(rollback.ledgerDirectionFor(bet)).toBe(LedgerDirection.CREDIT);
+    });
+
+    it('should return DEBIT for ROLLBACK referencing WIN', () => {
+      const rollback = createTransaction(Kind.ROLLBACK, 'external-win');
+      const win = createTransaction(Kind.WIN);
+
+      expect(rollback.ledgerDirectionFor(win)).toBe(LedgerDirection.DEBIT);
+    });
+
+    it('should return DEBIT for ROLLBACK referencing REFUND', () => {
+      const rollback = createTransaction(Kind.ROLLBACK, 'external-refund');
+      const refund = createTransaction(Kind.REFUND, 'external-bet');
+
+      expect(rollback.ledgerDirectionFor(refund)).toBe(LedgerDirection.DEBIT);
+    });
+
+    it('should reject ROLLBACK without a reference', () => {
+      const rollback = createTransaction(Kind.ROLLBACK, 'external-bet');
+
+      expect(() => rollback.ledgerDirectionFor()).toThrow();
+    });
   });
-
-  it('should return CREDIT for WIN', () => {
-    expect(createTransaction(Kind.WIN).ledgerDirectionFor())
-      .toBe(LedgerDirection.CREDIT);
-  });
-
-  it('should return undefined for LOSS', () => {
-    expect(createTransaction(Kind.LOSS).ledgerDirectionFor())
-      .toBeUndefined();
-  });
-
-  it('should return CREDIT for REFUND referencing BET', () => {
-    const refund = createTransaction(Kind.REFUND, 'external-bet');
-    const bet = createTransaction(Kind.BET);
-
-    expect(refund.ledgerDirectionFor(bet))
-      .toBe(LedgerDirection.CREDIT);
-  });
-
-  it('should reject REFUND referencing WIN', () => {
-    const refund = createTransaction(Kind.REFUND, 'external-win');
-    const win = createTransaction(Kind.WIN);
-
-    expect(() => refund.ledgerDirectionFor(win)).toThrow();
-  });
-
-  it('should return CREDIT for ROLLBACK referencing BET', () => {
-    const rollback = createTransaction(Kind.ROLLBACK, 'external-bet');
-    const bet = createTransaction(Kind.BET);
-
-    expect(rollback.ledgerDirectionFor(bet))
-      .toBe(LedgerDirection.CREDIT);
-  });
-
-  it('should return DEBIT for ROLLBACK referencing WIN', () => {
-    const rollback = createTransaction(Kind.ROLLBACK, 'external-win');
-    const win = createTransaction(Kind.WIN);
-
-    expect(rollback.ledgerDirectionFor(win))
-      .toBe(LedgerDirection.DEBIT);
-  });
-
-  it('should return DEBIT for ROLLBACK referencing REFUND', () => {
-    const rollback = createTransaction(Kind.ROLLBACK, 'external-refund');
-    const refund = createTransaction(Kind.REFUND, 'external-bet');
-
-    expect(rollback.ledgerDirectionFor(refund))
-      .toBe(LedgerDirection.DEBIT);
-  });
-
-  it('should reject ROLLBACK without a reference', () => {
-    const rollback = createTransaction(Kind.ROLLBACK, 'external-bet');
-
-    expect(() => rollback.ledgerDirectionFor()).toThrow();
-  });
-});
   describe('queries', () => {
     it('should identify terminal statuses', () => {
       const transaction = createTransaction();
 
       expect(transaction.isTerminal()).toBe(false);
 
-      transaction.markProcessed(
-        new Date('2026-01-01T10:01:00.000Z'),
-      );
+      transaction.markProcessed(new Date('2026-01-01T10:01:00.000Z'));
 
       expect(transaction.isTerminal()).toBe(true);
     });

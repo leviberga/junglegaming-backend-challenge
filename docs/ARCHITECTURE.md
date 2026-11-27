@@ -19,17 +19,17 @@ A arquitetura será desenvolvida incrementalmente, começando pela fundação t�
 
 ## 2. Stack tecnológica
 
-| Tecnologia | Responsabilidade |
-|---|---|
-| Bun 1.x | Runtime e execução de testes |
-| TypeScript | Linguagem principal, com strict mode |
-| NestJS | Framework e organização da aplicação |
-| PostgreSQL 17 | Persistência relacional |
-| MikroORM 7 | Mapeamento objeto-relacional |
-| Docker Compose | Ambiente local de infraestrutura |
-| LocalStack | Emulação local de serviços AWS, incluindo SQS |
-| decimal.js | Aritmética decimal para valores financeiros |
-| Bun Test | Testes automatizados |
+| Tecnologia     | Responsabilidade                              |
+| -------------- | --------------------------------------------- |
+| Bun 1.x        | Runtime e execução de testes                  |
+| TypeScript     | Linguagem principal, com strict mode          |
+| NestJS         | Framework e organização da aplicação          |
+| PostgreSQL 17  | Persistência relacional                       |
+| MikroORM 7     | Mapeamento objeto-relacional                  |
+| Docker Compose | Ambiente local de infraestrutura              |
+| LocalStack     | Emulação local de serviços AWS, incluindo SQS |
+| decimal.js     | Aritmética decimal para valores financeiros   |
+| Bun Test       | Testes automatizados                          |
 
 ### Decisões sobre o runtime
 
@@ -161,8 +161,8 @@ A criação utiliza um objeto de propriedades:
 
 ```typescript
 Money.from({
-    amount: '25.00',
-    currency: 'BRL',
+  amount: '25.00',
+  currency: 'BRL',
 });
 ```
 
@@ -191,8 +191,8 @@ A representação serializada utiliza sempre duas casas decimais:
 
 ```json
 {
-    "amount": "25.00",
-    "currency": "BRL"
+  "amount": "25.00",
+  "currency": "BRL"
 }
 ```
 
@@ -368,15 +368,18 @@ domain/shared/errors/
 └── insufficient-funds.error.ts
 ```
 
+`InvalidTransactionStateError` fica junto ao agregado em `domain/wager-transaction/`.
+
 Cada erro possui um código identificador estável:
 
-| Erro | Código |
-|---|---|
-| `InvalidMoneyError` | `INVALID_MONEY` |
-| `CurrencyMismatchError` | `CURRENCY_MISMATCH` |
-| `MoneyOverflowError` | `MONEY_OVERFLOW` |
-| `InvalidWalletError` | `INVALID_WALLET` |
-| `InsufficientFundsError` | `INSUFFICIENT_FUNDS` |
+| Erro                           | Código                      |
+| ------------------------------ | --------------------------- |
+| `InvalidMoneyError`            | `INVALID_MONEY`             |
+| `CurrencyMismatchError`        | `CURRENCY_MISMATCH`         |
+| `MoneyOverflowError`           | `MONEY_OVERFLOW`            |
+| `InvalidWalletError`           | `INVALID_WALLET`            |
+| `InsufficientFundsError`       | `INSUFFICIENT_FUNDS`        |
+| `InvalidTransactionStateError` | `INVALID_TRANSACTION_STATE` |
 
 A hierarquia permite identificar erros de negócio sem acoplar o domínio a exceções HTTP ou mecanismos específicos do NestJS.
 
@@ -388,11 +391,11 @@ As próximas etapas do domínio e da aplicação deverão implementar os seguint
 
 ### WagerTransaction
 
-Representa uma operação de aposta e seu ciclo de vida.
+`WagerTransaction` representa uma operação de aposta e seu ciclo de vida. A criação externa nasce em `PENDING`; operações `OPENING` só podem ser criadas pela factory interna `createOpening()`.
 
-Deverá controlar estados e transições válidas, evitando processamento duplicado ou transições inconsistentes.
+As transições permitidas são `PENDING → PENDING_REFERENCE`, `PENDING → PROCESSED | REJECTED | FAILED` e `PENDING_REFERENCE → PROCESSED | REJECTED | FAILED`. Os três últimos estados são terminais; tentar alterá-los lança `InvalidTransactionStateError`.
 
-A criação de transações de abertura de carteira deverá possuir um fluxo específico, separado da criação de transações de aposta.
+`REFUND` e `ROLLBACK` exigem referência externa e registram a referência interna ao serem processadas. `ledgerDirectionFor()` define a direção financeira conforme o tipo e a transação referenciada; `LOSS` não altera saldo.
 
 ### Idempotência
 
@@ -503,7 +506,7 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 
 ### Estado atual da suíte
 
-A suíte completa possui **113 testes passando e nenhum teste falhando**.
+A suíte completa possui **149 testes passando e nenhum teste falhando**.
 
 ## 9. Estado atual do desenvolvimento
 
@@ -545,10 +548,10 @@ A suíte completa possui **113 testes passando e nenhum teste falhando**.
 - [x] `WalletLedgerEntry`.
 - [x] Recuperação e validação de integridade do ledger.
 - [x] Testes unitários de Wallet e WalletLedgerEntry.
-- [ ] `WagerTransaction`.
-- [ ] Testes das regras de negócio de WagerTransaction.
+- [x] `WagerTransaction` e transições de estado.
+- [x] Testes das regras de negócio de WagerTransaction.
 
-**Suíte atual: 113 testes passando e nenhum teste falhando.**
+**Suíte atual: 149 testes passando e nenhum teste falhando.**
 
 ### Próximas fases
 

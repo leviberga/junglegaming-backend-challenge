@@ -1,9 +1,9 @@
-
 import { DomainError } from '../shared/errors/domain.error';
 import type { Money } from '../shared/value-objects/money';
 import { LedgerDirection } from './ledger-direction';
 import type { CreateWagerTransactionProps } from './create-wager-transaction-props';
 import type { WagerTransactionProps } from './wager-transaction-props';
+import { InvalidTransactionStateError } from './invalid-transaction-state.error';
 import { WagerTransactionKind } from './wager-transaction-kind';
 import { WagerTransactionStatus } from './wager-transaction-status';
 
@@ -14,13 +14,17 @@ class InvalidWagerTransactionError extends DomainError {
 }
 
 export class WagerTransaction {
-  private constructor(
-    private readonly props: WagerTransactionProps,
-  ) {}
+  private readonly props: WagerTransactionProps;
 
-  static create(
-    props: CreateWagerTransactionProps,
-  ): WagerTransaction {
+  private constructor(props: WagerTransactionProps) {
+    this.props = {
+      ...props,
+      createdAt: new Date(props.createdAt),
+      processedAt: props.processedAt ? new Date(props.processedAt) : undefined,
+    };
+  }
+
+  static create(props: CreateWagerTransactionProps): WagerTransaction {
     if (props.kind === WagerTransactionKind.OPENING) {
       throw new InvalidWagerTransactionError(
         'OPENING transactions must be created internally',
@@ -37,7 +41,7 @@ export class WagerTransaction {
 
     if (
       this.requiresReferenceFor(props.kind) &&
-      !props.referenceExternalTransactionId
+      !props.referenceExternalTransactionId?.trim()
     ) {
       throw new InvalidWagerTransactionError(
         'This transaction kind requires an external reference',
@@ -46,7 +50,7 @@ export class WagerTransaction {
 
     if (
       !this.requiresReferenceFor(props.kind) &&
-      props.referenceExternalTransactionId
+      props.referenceExternalTransactionId !== undefined
     ) {
       throw new InvalidWagerTransactionError(
         'This transaction kind cannot have an external reference',
@@ -59,38 +63,34 @@ export class WagerTransaction {
     });
   }
 
-  static createOpening(
-  props: CreateWagerTransactionProps,
-): WagerTransaction {
-  if (props.kind !== WagerTransactionKind.OPENING) {
-    throw new InvalidWagerTransactionError(
-      'Opening factory only accepts OPENING transactions',
-    );
+  static createOpening(props: CreateWagerTransactionProps): WagerTransaction {
+    if (props.kind !== WagerTransactionKind.OPENING) {
+      throw new InvalidWagerTransactionError(
+        'Opening factory only accepts OPENING transactions',
+      );
+    }
+
+    this.validateRequiredFields(props);
+
+    if (!props.money.isPositive()) {
+      throw new InvalidWagerTransactionError(
+        'Opening transaction amount must be positive',
+      );
+    }
+
+    if (props.referenceExternalTransactionId !== undefined) {
+      throw new InvalidWagerTransactionError(
+        'Opening transaction cannot have an external reference',
+      );
+    }
+
+    return new WagerTransaction({
+      ...props,
+      status: WagerTransactionStatus.PENDING,
+    });
   }
 
-  this.validateRequiredFields(props);
-
-  if (!props.money.isPositive()) {
-    throw new InvalidWagerTransactionError(
-      'Opening transaction amount must be positive',
-    );
-  }
-
-  if (props.referenceExternalTransactionId) {
-    throw new InvalidWagerTransactionError(
-      'Opening transaction cannot have an external reference',
-    );
-  }
-
-  return new WagerTransaction({
-    ...props,
-    status: WagerTransactionStatus.PENDING,
-  });
-}
-
-  static rehydrate(
-    props: WagerTransactionProps,
-  ): WagerTransaction {
+  static rehydrate(props: WagerTransactionProps): WagerTransaction {
     return new WagerTransaction(props);
   }
 
@@ -115,23 +115,21 @@ export class WagerTransaction {
       );
     }
 
-    if (!(props.createdAt instanceof Date) ||
-        Number.isNaN(props.createdAt.getTime())) {
+    if (
+      !(props.createdAt instanceof Date) ||
+      Number.isNaN(props.createdAt.getTime())
+    ) {
       throw new InvalidWagerTransactionError(
         'Transaction creation date is invalid',
       );
     }
 
     if (!props.money) {
-      throw new InvalidWagerTransactionError(
-        'Transaction money is required',
-      );
+      throw new InvalidWagerTransactionError('Transaction money is required');
     }
   }
 
-  private static requiresReferenceFor(
-    kind: WagerTransactionKind,
-  ): boolean {
+  private static requiresReferenceFor(kind: WagerTransactionKind): boolean {
     return (
       kind === WagerTransactionKind.REFUND ||
       kind === WagerTransactionKind.ROLLBACK
@@ -240,18 +238,18 @@ export class WagerTransaction {
     this.props.status = WagerTransactionStatus.PENDING_REFERENCE;
   }
 
-  markProcessed(
-    at: Date,
-    referenceTransactionId?: string,
-  ): void {
+  markProcessed(at: Date, referenceTransactionId?: string): void {
     this.ensurePending();
 
-    if (
-      this.requiresReference() &&
-      !referenceTransactionId
-    ) {
+    if (this.requiresReference() && !referenceTransactionId?.trim()) {
       throw new InvalidWagerTransactionError(
         'A reference transaction ID is required',
+      );
+    }
+
+    if (!this.requiresReference() && referenceTransactionId !== undefined) {
+      throw new InvalidWagerTransactionError(
+        'This transaction kind cannot have an internal reference',
       );
     }
 
@@ -283,7 +281,7 @@ export class WagerTransaction {
       this.props.status !== WagerTransactionStatus.PENDING &&
       this.props.status !== WagerTransactionStatus.PENDING_REFERENCE
     ) {
-      throw new InvalidWagerTransactionError(
+      throw new InvalidTransactionStateError(
         `Cannot change transaction from status ${this.props.status}`,
       );
     }
@@ -291,20 +289,13 @@ export class WagerTransaction {
 
   private validateFailureCode(code: string): void {
     if (!code?.trim()) {
-      throw new InvalidWagerTransactionError(
-        'Failure code cannot be empty',
-      );
+      throw new InvalidWagerTransactionError('Failure code cannot be empty');
     }
   }
 
   private validateDate(date: Date): void {
-    if (
-      !(date instanceof Date) ||
-      Number.isNaN(date.getTime())
-    ) {
-      throw new InvalidWagerTransactionError(
-        'Processing date is invalid',
-      );
+    if (!(date instanceof Date) || Number.isNaN(date.getTime())) {
+      throw new InvalidWagerTransactionError('Processing date is invalid');
     }
 
     if (date.getTime() < this.props.createdAt.getTime()) {
@@ -314,50 +305,49 @@ export class WagerTransaction {
     }
   }
 
-  
-ledgerDirectionFor(
-  reference?: WagerTransaction,
-): LedgerDirection | undefined {
-  switch (this.props.kind) {
-    case WagerTransactionKind.OPENING:
-    case WagerTransactionKind.WIN:
-      return LedgerDirection.CREDIT;
+  ledgerDirectionFor(
+    reference?: WagerTransaction,
+  ): LedgerDirection | undefined {
+    switch (this.props.kind) {
+      case WagerTransactionKind.OPENING:
+      case WagerTransactionKind.WIN:
+        return LedgerDirection.CREDIT;
 
-    case WagerTransactionKind.BET:
-      return LedgerDirection.DEBIT;
+      case WagerTransactionKind.BET:
+        return LedgerDirection.DEBIT;
 
-    case WagerTransactionKind.LOSS:
-      return undefined;
+      case WagerTransactionKind.LOSS:
+        return undefined;
 
-    case WagerTransactionKind.REFUND:
-      if (!reference || reference.kind !== WagerTransactionKind.BET) {
-        throw new InvalidWagerTransactionError(
-          'REFUND must reference a BET transaction',
-        );
-      }
-
-      return LedgerDirection.CREDIT;
-
-    case WagerTransactionKind.ROLLBACK:
-      if (!reference) {
-        throw new InvalidWagerTransactionError(
-          'ROLLBACK requires a reference transaction',
-        );
-      }
-
-      switch (reference.kind) {
-        case WagerTransactionKind.BET:
-          return LedgerDirection.CREDIT;
-
-        case WagerTransactionKind.WIN:
-        case WagerTransactionKind.REFUND:
-          return LedgerDirection.DEBIT;
-
-        default:
+      case WagerTransactionKind.REFUND:
+        if (!reference || reference.kind !== WagerTransactionKind.BET) {
           throw new InvalidWagerTransactionError(
-            'ROLLBACK must reference a BET, WIN or REFUND transaction',
+            'REFUND must reference a BET transaction',
           );
-      }
+        }
+
+        return LedgerDirection.CREDIT;
+
+      case WagerTransactionKind.ROLLBACK:
+        if (!reference) {
+          throw new InvalidWagerTransactionError(
+            'ROLLBACK requires a reference transaction',
+          );
+        }
+
+        switch (reference.kind) {
+          case WagerTransactionKind.BET:
+            return LedgerDirection.CREDIT;
+
+          case WagerTransactionKind.WIN:
+          case WagerTransactionKind.REFUND:
+            return LedgerDirection.DEBIT;
+
+          default:
+            throw new InvalidWagerTransactionError(
+              'ROLLBACK must reference a BET, WIN or REFUND transaction',
+            );
+        }
+    }
   }
-}
 }
