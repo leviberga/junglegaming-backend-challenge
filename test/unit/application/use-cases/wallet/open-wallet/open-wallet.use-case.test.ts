@@ -11,17 +11,20 @@ import type { WalletLedgerEntry } from '../../../../../../src/domain/wallet/wall
 import type { WagerTransactionRepository } from '../../../../../../src/application/ports/repositories/wager-transaction.repository';
 import type { WalletLedgerRepository } from '../../../../../../src/application/ports/repositories/wallet-ledger.repository';
 import type { WalletRepository } from '../../../../../../src/application/ports/repositories/wallet.repository';
+import type { OutboxRepository } from '../../../../../../src/application/ports/repositories/outbox.repository';
 import type { TransactionManager } from '../../../../../../src/application/ports/transaction-manager';
 import type { OpenWalletInput } from '../../../../../../src/application/use-cases/wallet/open-wallet/open-wallet.input';
 import { OpenWalletUseCase } from '../../../../../../src/application/use-cases/wallet/open-wallet/open-wallet.use-case';
+import { OutboxMessage } from '../../../../../../src/domain/messaging/outbox-message';
 
 type Writes = {
   wallets: Wallet[];
   transactions: WagerTransaction[];
   ledgerEntries: WalletLedgerEntry[];
+  outboxMessages: OutboxMessage[];
 };
 
-type FailurePoint = 'transaction' | 'ledger';
+type FailurePoint = 'transaction' | 'ledger' | 'outbox';
 
 interface HarnessOptions {
   existingWallet?: Wallet;
@@ -36,6 +39,7 @@ function createHarness(options: HarnessOptions = {}) {
     wallets: [],
     transactions: [],
     ledgerEntries: [],
+    outboxMessages: [],
   };
   let transactionCount = 0;
   let flushCount = 0;
@@ -43,6 +47,7 @@ function createHarness(options: HarnessOptions = {}) {
     wallet: 0,
     transaction: 0,
     ledger: 0,
+    outbox: 0,
   };
 
   const transactionManager: TransactionManager = {
@@ -52,6 +57,7 @@ function createHarness(options: HarnessOptions = {}) {
         wallets: [],
         transactions: [],
         ledgerEntries: [],
+        outboxMessages: [],
       };
       pendingWrites = writes;
 
@@ -144,11 +150,33 @@ function createHarness(options: HarnessOptions = {}) {
     },
   };
 
+  const outboxRepository: OutboxRepository = {
+    async findByEventId() {
+      return null;
+    },
+    async findDueUnpublished() {
+      return [];
+    },
+    async save(message) {
+      if (!pendingWrites) {
+        throw new Error('Outbox save must run inside a transaction');
+      }
+
+      saveCounts.outbox += 1;
+      if (options.failurePoint === 'outbox') {
+        throw new Error('Outbox persistence failed');
+      }
+
+      pendingWrites.outboxMessages.push(message);
+    },
+  };
+
   return {
     useCase: new OpenWalletUseCase(
       walletRepository,
       ledgerRepository,
       transactionRepository,
+      outboxRepository,
       transactionManager,
     ),
     get committedWrites() {
@@ -215,6 +243,7 @@ describe('OpenWalletUseCase', () => {
     expect(harness.committedWrites.wallets).toEqual([wallet]);
     expect(harness.committedWrites.transactions).toHaveLength(0);
     expect(harness.committedWrites.ledgerEntries).toHaveLength(0);
+    expect(harness.committedWrites.outboxMessages).toHaveLength(0);
     expect(harness.transactionCount).toBe(1);
     expect(harness.flushCount).toBe(0);
   });
@@ -245,8 +274,26 @@ describe('OpenWalletUseCase', () => {
     });
     expect(entry.balanceAfter).toEqual(wallet.balance);
     expect(entry.isBalanced()).toBe(true);
+    expect(
+      harness.committedWrites.outboxMessages.map(
+        (message) => message.eventType,
+      ),
+    ).toEqual(['WagerTransactionProcessed', 'WalletBalanceChanged']);
+    expect(harness.committedWrites.outboxMessages[1].payload).toMatchObject({
+      eventType: 'WalletBalanceChanged',
+      version: 1,
+      data: {
+        walletId: wallet.id,
+        transactionId: transaction.id,
+        direction: 'CREDIT',
+        money: { amount: '100.00', currency: 'BRL' },
+        balanceBefore: { amount: '0.00', currency: 'BRL' },
+        balanceAfter: { amount: '100.00', currency: 'BRL' },
+        walletVersion: 1,
+      },
+    });
     expect(harness.transactionCount).toBe(1);
-    expect(harness.flushCount).toBe(2);
+    expect(harness.flushCount).toBe(3);
   });
 
   it('rejects a duplicate player and currency without saving anything', async () => {
@@ -263,6 +310,7 @@ describe('OpenWalletUseCase', () => {
       wallet: 0,
       transaction: 0,
       ledger: 0,
+      outbox: 0,
     });
     expect(harness.committedWrites.wallets).toHaveLength(0);
     expect(harness.transactionCount).toBe(1);
@@ -300,11 +348,13 @@ describe('OpenWalletUseCase', () => {
       wallet: 1,
       transaction: 1,
       ledger: 0,
+      outbox: 0,
     });
     expect(harness.flushCount).toBe(1);
     expect(harness.committedWrites.wallets).toHaveLength(0);
     expect(harness.committedWrites.transactions).toHaveLength(0);
     expect(harness.committedWrites.ledgerEntries).toHaveLength(0);
+    expect(harness.committedWrites.outboxMessages).toHaveLength(0);
   });
 
   it('rolls back the wallet and opening transaction when saving the ledger fails', async () => {
@@ -320,10 +370,33 @@ describe('OpenWalletUseCase', () => {
       wallet: 1,
       transaction: 1,
       ledger: 1,
+      outbox: 0,
     });
     expect(harness.flushCount).toBe(2);
     expect(harness.committedWrites.wallets).toHaveLength(0);
     expect(harness.committedWrites.transactions).toHaveLength(0);
     expect(harness.committedWrites.ledgerEntries).toHaveLength(0);
+    expect(harness.committedWrites.outboxMessages).toHaveLength(0);
+  });
+
+  it('rolls back wallet, opening transaction and ledger when outbox persistence fails', async () => {
+    const harness = createHarness({ failurePoint: 'outbox' });
+
+    const error = await captureRejection(
+      harness.useCase.execute(makeInput('100.00')),
+    );
+
+    expect(error.message).toBe('Outbox persistence failed');
+    expect(harness.saveCounts).toEqual({
+      wallet: 1,
+      transaction: 1,
+      ledger: 1,
+      outbox: 1,
+    });
+    expect(harness.flushCount).toBe(3);
+    expect(harness.committedWrites.wallets).toHaveLength(0);
+    expect(harness.committedWrites.transactions).toHaveLength(0);
+    expect(harness.committedWrites.ledgerEntries).toHaveLength(0);
+    expect(harness.committedWrites.outboxMessages).toHaveLength(0);
   });
 });

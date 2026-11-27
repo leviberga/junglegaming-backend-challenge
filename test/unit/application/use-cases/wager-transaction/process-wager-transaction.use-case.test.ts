@@ -5,6 +5,7 @@ import { IdempotencyConflictError } from '../../../../../src/application/errors/
 import type { WagerTransactionRepository } from '../../../../../src/application/ports/repositories/wager-transaction.repository';
 import type { WalletLedgerRepository } from '../../../../../src/application/ports/repositories/wallet-ledger.repository';
 import type { WalletRepository } from '../../../../../src/application/ports/repositories/wallet.repository';
+import type { OutboxRepository } from '../../../../../src/application/ports/repositories/outbox.repository';
 import type { TransactionManager } from '../../../../../src/application/ports/transaction-manager';
 import type { ProcessWagerTransactionInput } from '../../../../../src/application/use-cases/wager-transaction/process-wager-transaction/process-wager-transaction.input';
 import { ProcessWagerTransactionUseCase } from '../../../../../src/application/use-cases/wager-transaction/process-wager-transaction/process-wager-transaction.use-case';
@@ -15,6 +16,8 @@ import { WagerTransactionStatus } from '../../../../../src/domain/wager-transact
 import { WagerTransaction } from '../../../../../src/domain/wager-transaction/wager-transaction';
 import type { WalletLedgerEntry } from '../../../../../src/domain/wallet/wallet-ledger-entry';
 import { Wallet } from '../../../../../src/domain/wallet/wallet';
+import { OutboxMessage } from '../../../../../src/domain/messaging/outbox-message';
+import { createEventContext } from '../../../../../src/application/events/create-event-context';
 
 const PLAYER_ID = '0192f28f-5dc0-7d58-bdb2-814ad6a0f4a1';
 const OTHER_PLAYER_ID = '0192f28f-5dc0-7d58-bdb2-814ad6a0f4a2';
@@ -25,9 +28,10 @@ type Writes = {
   wallet?: Wallet;
   transactions: WagerTransaction[];
   ledgerEntries: WalletLedgerEntry[];
+  outboxMessages: OutboxMessage[];
 };
 
-type FailurePoint = 'transaction' | 'ledger' | 'flush';
+type FailurePoint = 'transaction' | 'ledger' | 'flush' | 'outbox';
 
 function createWallet(balance = '100.00'): Wallet {
   return Wallet.open({
@@ -61,6 +65,7 @@ function createHarness(
   let committedWallet = createWallet(options.initialBalance);
   let committedTransactions: WagerTransaction[] = [];
   let committedLedgerEntries: WalletLedgerEntry[] = [];
+  let committedOutboxMessages: OutboxMessage[] = [];
   let currentWrites: Writes | undefined;
   let currentWallet: Wallet | undefined;
   let transactionCount = 0;
@@ -70,7 +75,11 @@ function createHarness(
     async runInTransaction<T>(operation: () => Promise<T>): Promise<T> {
       transactionCount += 1;
       currentWallet = copyWallet(committedWallet);
-      currentWrites = { transactions: [], ledgerEntries: [] };
+      currentWrites = {
+        transactions: [],
+        ledgerEntries: [],
+        outboxMessages: [],
+      };
 
       try {
         const result = await operation();
@@ -82,6 +91,9 @@ function createHarness(
         );
         committedLedgerEntries = committedLedgerEntries.concat(
           currentWrites.ledgerEntries,
+        );
+        committedOutboxMessages = committedOutboxMessages.concat(
+          currentWrites.outboxMessages,
         );
 
         return result;
@@ -192,11 +204,32 @@ function createHarness(
     },
   };
 
+  const outboxRepository: OutboxRepository = {
+    async findByEventId() {
+      return null;
+    },
+    async findDueUnpublished() {
+      return [];
+    },
+    async save(message) {
+      if (!currentWrites) {
+        throw new Error('Outbox save must run inside a transaction');
+      }
+
+      if (options.failurePoint === 'outbox') {
+        throw new Error('Outbox persistence failed');
+      }
+
+      currentWrites.outboxMessages.push(message);
+    },
+  };
+
   return {
     useCase: new ProcessWagerTransactionUseCase(
       walletRepository,
       ledgerRepository,
       transactionRepository,
+      outboxRepository,
       transactionManager,
     ),
     get wallet() {
@@ -207,6 +240,9 @@ function createHarness(
     },
     get ledgerEntries() {
       return committedLedgerEntries;
+    },
+    get outboxMessages() {
+      return committedOutboxMessages;
     },
     get transactionCount() {
       return transactionCount;
@@ -251,8 +287,12 @@ async function captureRejection(operation: Promise<unknown>): Promise<Error> {
 describe('ProcessWagerTransactionUseCase', () => {
   it('processes a BET atomically and persists the resulting balance snapshot', async () => {
     const harness = createHarness();
+    const eventContext = createEventContext({
+      correlationId: 'request-correlation',
+      causationId: 'provider-command',
+    });
 
-    const result = await harness.useCase.execute(makeInput());
+    const result = await harness.useCase.execute(makeInput(), eventContext);
     const [transaction] = harness.transactions;
     const [entry] = harness.ledgerEntries;
 
@@ -269,6 +309,64 @@ describe('ProcessWagerTransactionUseCase', () => {
     );
     expect(entry.direction).toBe('DEBIT');
     expect(entry.balanceAfter.toJSON()).toEqual(result.balance.toJSON());
+    expect(harness.flushCount).toBe(2);
+    expect(harness.outboxMessages.map((message) => message.eventType)).toEqual([
+      'WagerTransactionProcessed',
+      'WalletBalanceChanged',
+    ]);
+    expect(
+      harness.outboxMessages.map((message) => ({
+        aggregateType: message.aggregateType,
+        aggregateId: message.aggregateId,
+        eventVersion: message.eventVersion,
+      })),
+    ).toEqual([
+      {
+        aggregateType: 'WagerTransaction',
+        aggregateId: transaction.id,
+        eventVersion: 1,
+      },
+      {
+        aggregateType: 'Wallet',
+        aggregateId: WALLET_ID,
+        eventVersion: 1,
+      },
+    ]);
+    expect(
+      harness.outboxMessages.map((message) => message.correlationId),
+    ).toEqual(['request-correlation', 'request-correlation']);
+    expect(
+      harness.outboxMessages.map((message) => message.causationId),
+    ).toEqual(['provider-command', 'provider-command']);
+    expect(harness.outboxMessages[1].payload).toMatchObject({
+      eventId: harness.outboxMessages[1].eventId,
+      eventType: 'WalletBalanceChanged',
+      version: 1,
+      data: {
+        walletId: WALLET_ID,
+        transactionId: transaction.id,
+        direction: 'DEBIT',
+        money: { amount: '10.00', currency: 'BRL' },
+        balanceBefore: { amount: '100.00', currency: 'BRL' },
+        balanceAfter: { amount: '90.00', currency: 'BRL' },
+        walletVersion: 2,
+      },
+    });
+  });
+
+  it('generates one correlation ID and reuses it across the operation events', async () => {
+    const harness = createHarness();
+
+    await harness.useCase.execute(makeInput());
+
+    const correlationIds = harness.outboxMessages.map(
+      (message) => message.correlationId,
+    );
+    expect(correlationIds).toHaveLength(2);
+    expect(correlationIds[0]).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
+    expect(correlationIds[1]).toBe(correlationIds[0]);
   });
 
   it('credits WIN transactions and records LOSS without changing the wallet or ledger', async () => {
@@ -300,6 +398,15 @@ describe('ProcessWagerTransactionUseCase', () => {
     expect(loss.balance.toJSON()).toEqual(win.balance.toJSON());
     expect(harness.wallet.version).toBe(versionAfterWin);
     expect(harness.ledgerEntries).toHaveLength(ledgerCountAfterWin);
+    expect(harness.flushCount).toBe(3);
+    expect(harness.outboxMessages[1].payload).toMatchObject({
+      data: { direction: 'CREDIT' },
+    });
+    expect(harness.outboxMessages.map((message) => message.eventType)).toEqual([
+      'WagerTransactionProcessed',
+      'WalletBalanceChanged',
+      'WagerTransactionProcessed',
+    ]);
   });
 
   it('credits a WIN only when its optional reference is a processed BET in the same context', async () => {
@@ -341,6 +448,10 @@ describe('ProcessWagerTransactionUseCase', () => {
     });
     expect(harness.wallet.version).toBe(1);
     expect(harness.ledgerEntries).toHaveLength(0);
+    expect(harness.flushCount).toBe(1);
+    expect(harness.outboxMessages.map((message) => message.eventType)).toEqual([
+      'WagerTransactionRejected',
+    ]);
   });
 
   it('returns the original result balance on an idempotent replay', async () => {
@@ -361,6 +472,7 @@ describe('ProcessWagerTransactionUseCase', () => {
     expect(replay.transactionId).toBe(first.transactionId);
     expect(replay.balance.toJSON()).toEqual(first.balance.toJSON());
     expect(harness.ledgerEntries).toHaveLength(2);
+    expect(harness.outboxMessages).toHaveLength(4);
   });
 
   it('uses normalized money and the external ID for replay independently of the idempotency key', async () => {
@@ -429,6 +541,10 @@ describe('ProcessWagerTransactionUseCase', () => {
     });
     expect(harness.wallet.version).toBe(1);
     expect(harness.ledgerEntries).toHaveLength(0);
+    expect(harness.flushCount).toBe(1);
+    expect(harness.outboxMessages.map((message) => message.eventType)).toEqual([
+      'WagerTransactionPendingReference',
+    ]);
   });
 
   it('rejects a matching reference that belongs to another provider', async () => {
@@ -485,6 +601,12 @@ describe('ProcessWagerTransactionUseCase', () => {
       WagerTransactionFailureCode.REFERENCE_ALREADY_REVERSED,
     );
     expect(harness.ledgerEntries).toHaveLength(2);
+    expect(harness.outboxMessages[2].payload).toMatchObject({
+      data: { kind: WagerTransactionKind.REFUND },
+    });
+    expect(harness.outboxMessages[3].payload).toMatchObject({
+      data: { direction: 'CREDIT' },
+    });
   });
 
   it('rejects a ROLLBACK directly on a BET that has already been refunded', async () => {
@@ -582,6 +704,12 @@ describe('ProcessWagerTransactionUseCase', () => {
       'CREDIT',
       'DEBIT',
     ]);
+    expect(harness.outboxMessages.at(-1)?.eventType).toBe(
+      'WalletBalanceChanged',
+    );
+    expect(harness.outboxMessages.at(-1)?.payload).toMatchObject({
+      data: { direction: 'DEBIT' },
+    });
   });
 
   it('rejects a reversal when its amount does not match the reference', async () => {
@@ -625,6 +753,49 @@ describe('ProcessWagerTransactionUseCase', () => {
       'DEBIT',
       'CREDIT',
     ]);
+    expect(harness.outboxMessages.at(-1)?.payload).toMatchObject({
+      data: { direction: 'CREDIT' },
+    });
+  });
+
+  it('processes a ROLLBACK of a WIN as a debit and reports the ledger balances', async () => {
+    const harness = createHarness();
+    await harness.useCase.execute(
+      makeInput({
+        externalTransactionId: 'win-to-rollback',
+        idempotencyKey: 'win-to-rollback-key',
+        kind: WagerTransactionKind.WIN,
+        money: { amount: '20.00', currency: 'BRL' },
+      }),
+    );
+
+    const rollback = await harness.useCase.execute(
+      makeInput({
+        externalTransactionId: 'rollback-win',
+        idempotencyKey: 'rollback-win-key',
+        kind: WagerTransactionKind.ROLLBACK,
+        money: { amount: '20.00', currency: 'BRL' },
+        referenceExternalTransactionId: 'win-to-rollback',
+      }),
+    );
+
+    expect(rollback.status).toBe(WagerTransactionStatus.PROCESSED);
+    expect(rollback.balance.toJSON()).toEqual({
+      amount: '100.00',
+      currency: 'BRL',
+    });
+    expect(harness.ledgerEntries[1].direction).toBe('DEBIT');
+    expect(harness.outboxMessages.at(-1)?.eventType).toBe(
+      'WalletBalanceChanged',
+    );
+    expect(harness.outboxMessages.at(-1)?.payload).toMatchObject({
+      data: {
+        direction: 'DEBIT',
+        money: { amount: '20.00', currency: 'BRL' },
+        balanceBefore: { amount: '120.00', currency: 'BRL' },
+        balanceAfter: { amount: '100.00', currency: 'BRL' },
+      },
+    });
   });
 
   it('uses a distinct rejection code when a ROLLBACK debit would make the balance negative', async () => {
@@ -741,8 +912,27 @@ describe('ProcessWagerTransactionUseCase', () => {
     expect(harness.ledgerEntries).toHaveLength(0);
   });
 
+  it('does not emit events for validation failures before persistence', async () => {
+    const harness = createHarness();
+
+    await captureRejection(
+      harness.useCase.execute(
+        makeInput({ kind: WagerTransactionKind.OPENING }),
+      ),
+    );
+
+    expect(harness.transactionCount).toBe(0);
+    expect(harness.transactions).toHaveLength(0);
+    expect(harness.outboxMessages).toHaveLength(0);
+  });
+
   it('rolls back wallet and transaction writes when transaction, flush, or ledger persistence fails', async () => {
-    for (const failurePoint of ['transaction', 'flush', 'ledger'] as const) {
+    for (const failurePoint of [
+      'transaction',
+      'flush',
+      'ledger',
+      'outbox',
+    ] as const) {
       const harness = createHarness({ failurePoint });
 
       await captureRejection(harness.useCase.execute(makeInput()));
@@ -754,6 +944,7 @@ describe('ProcessWagerTransactionUseCase', () => {
       expect(harness.wallet.version).toBe(1);
       expect(harness.transactions).toHaveLength(0);
       expect(harness.ledgerEntries).toHaveLength(0);
+      expect(harness.outboxMessages).toHaveLength(0);
     }
   });
 });

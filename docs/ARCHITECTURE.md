@@ -399,7 +399,7 @@ As transições permitidas são `PENDING → PENDING_REFERENCE`, `PENDING → PR
 
 O caso de uso valida o `playerId` como UUID e cria o `Money` antes de iniciar uma transação. Dentro de `TransactionManager.runInTransaction()`, verifica se já existe uma carteira para o jogador e a moeda e persiste a nova carteira.
 
-Saldo inicial zero gera somente a carteira. Saldo inicial positivo também gera uma transação interna `OPENING`, marcada como `PROCESSED`, e uma entrada `CREDIT` no ledger. As três gravações participam da mesma transação PostgreSQL, implementada por `EntityManager.transactional()` do MikroORM. O caso de uso faz flush da carteira antes da transação e da transação antes do ledger para respeitar as foreign keys; esses flushes não confirmam a transação. Falhas são propagadas para provocar rollback.
+Saldo inicial zero gera somente a carteira. Saldo inicial positivo também gera uma transação interna `OPENING`, marcada como `PROCESSED`, e uma entrada `CREDIT` no ledger. As três gravações participam da mesma transação PostgreSQL, implementada por `EntityManager.transactional()` do MikroORM. O caso de uso faz flush da carteira antes da transação e da transação antes do ledger para respeitar as foreign keys; depois do ledger, faz flush antes de persistir eventos Outbox. Esses flushes não confirmam a transação. Falhas são propagadas para provocar rollback.
 
 A unicidade de `(playerId, currency)` também é garantida pelo índice único `uq_wallets_player_currency`, protegendo contra criações concorrentes em instâncias diferentes. O `OpenWalletModule` conecta o caso de uso aos repositórios e ao transaction manager e é importado pelo `AppModule`.
 
@@ -441,6 +441,29 @@ Os modelos `InboxMessage` e `OutboxMessage` e seus repositórios são independen
 - As gravações dos repositórios participam da mesma transação PostgreSQL quando chamadas pelo mesmo `EntityManager` dentro de `TransactionManager.runInTransaction()`. A2.1 fornece essa persistência compartilhada, mas ainda não altera o caso de uso financeiro A1 nem grava eventos financeiros.
 
 Esta etapa não inclui publisher, polling, worker, consumer SQS, retries automáticos, DLQ ou claim concorrente. A publicação somente será adicionada quando o claim puder proteger publishers concorrentes e garantir recuperação por lease.
+
+#### Eventos financeiros e Transactional Outbox — A2.2
+
+Os eventos de integração são classes versionadas que estendem `IntegrationEvent`. Cada classe define seu `eventType` e `version`, serializa `occurredAt` como ISO-8601 e mantém valores monetários em `MoneyProps`, com `amount` decimal como string. O envelope completo é armazenado no payload JSONB; `eventType`, versão, aggregate, correlation e causation da linha Outbox correspondem aos metadados do envelope.
+
+`ProcessWagerTransactionUseCase` e `OpenWalletUseCase` persistem a Outbox pela porta `OutboxRepository` dentro do mesmo `TransactionManager.runInTransaction()` das gravações financeiras. Não há transação adicional nem publicação externa. Uma falha ao salvar qualquer evento propaga e reverte wallet, transação, ledger e Outbox em conjunto.
+
+Todos os caminhos descarregam (`flush`) as gravações financeiras antes da primeira tentativa de persistência Outbox. Assim, conflitos de unicidade financeiros — incluindo os da `WagerTransaction` em `LOSS`, pendências e rejeições sem ledger — são detectados enquanto a recuperação de idempotência A1 ainda pode ocorrer. O caminho com ledger faz flush após salvar o lançamento; `flush` não confirma a transação SQL. Depois de iniciada a persistência Outbox, suas falhas propagam para rollback, sem serem tratadas como replay financeiro.
+
+| Resultado persistido                                  | Eventos                                              |
+| ----------------------------------------------------- | ---------------------------------------------------- |
+| `BET`, `WIN`, `REFUND` ou `ROLLBACK` processado       | `WagerTransactionProcessed` e `WalletBalanceChanged` |
+| `LOSS` processada                                     | `WagerTransactionProcessed`                          |
+| Rejeição de regra de negócio persistida               | `WagerTransactionRejected`                           |
+| Referência obrigatória ainda ausente                  | `WagerTransactionPendingReference`                   |
+| `OPENING` positiva com transação e ledger persistidos | `WagerTransactionProcessed` e `WalletBalanceChanged` |
+| `OPENING` com saldo zero                              | Nenhum evento; não há transação ou lançamento        |
+
+`WalletBalanceChanged` usa direção e valores do lançamento efetivamente criado no ledger; não infere a direção a partir do tipo da operação. Replays idempotentes retornam a transação existente sem criar novos eventos. Falhas de validação anteriores à persistência também não produzem eventos.
+
+`EventContext` é recebido pelos casos de uso quando o chamador possui contexto de requisição; se omitido, `createEventContext` gera um `correlationId` UUID no limite do caso de uso. Adaptadores futuros devem encaminhar o correlation ID de entrada quando existente e podem fornecer o identificador da mensagem/ comando como `causationId`. Nenhum dos dois campos é derivado de `idempotencyKey` ou de referência financeira.
+
+Os eventos não publicam diretamente no SQS. A entrega e o claim concorrente continuam fora desta etapa.
 
 ### SQS e workers
 
@@ -516,7 +539,7 @@ Os testes do ledger cobrem:
 
 ### Testes de integração
 
-Os testes PostgreSQL de A1 validam o lock concorrente com duas apostas disputando saldo, replay idempotente concorrente, recuperação de conflito de unicidade após rollback e rollback integral quando a gravação do ledger falha depois do flush da wallet e da transação.
+Os testes PostgreSQL de A1 validam o lock concorrente com duas apostas disputando saldo, replay idempotente concorrente, recuperação de conflito de unicidade após rollback e rollback integral quando a gravação do ledger falha depois do flush da wallet e da transação. A2.2 também valida persistência atômica de eventos Outbox em operações financeiras e `OPENING`, ausência de eventos para abertura com saldo zero, conflitos concorrentes de idempotência em `LOSS`, referências pendentes e rejeições, rollback após falha do primeiro ou segundo evento e um único conjunto de eventos para requisições idempotentes concorrentes.
 
 ### Testes de concorrência e idempotência
 

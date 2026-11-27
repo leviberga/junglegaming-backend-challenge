@@ -8,13 +8,20 @@ import { InvalidWalletError } from '../../../../domain/shared/errors/invalid-wal
 import { Wallet } from '../../../../domain/wallet/wallet';
 import { WagerTransaction } from '../../../../domain/wager-transaction/wager-transaction';
 import { WagerTransactionKind } from '../../../../domain/wager-transaction/wager-transaction-kind';
+import { WagerTransactionProcessed } from '../../../../domain/messaging/events/wager-transaction-processed.event';
+import { WalletBalanceChanged } from '../../../../domain/messaging/events/wallet-balance-changed.event';
+import type { EventContext } from '../../../../domain/messaging/events/event-context';
 
+import { createEventContext } from '../../../events/create-event-context';
+import { persistIntegrationEvent } from '../../../events/persist-integration-event';
 import type { WalletRepository } from '../../../ports/repositories/wallet.repository';
 import type { WalletLedgerRepository } from '../../../ports/repositories/wallet-ledger.repository';
 import type { WagerTransactionRepository } from '../../../ports/repositories/wager-transaction.repository';
+import type { OutboxRepository } from '../../../ports/repositories/outbox.repository';
 import type { TransactionManager } from '../../../ports/transaction-manager';
 
 import {
+  OUTBOX_REPOSITORY,
   WALLET_REPOSITORY,
   WALLET_LEDGER_REPOSITORY,
   WAGER_TRANSACTION_REPOSITORY,
@@ -56,13 +63,18 @@ export class OpenWalletUseCase {
 
     @Inject(WAGER_TRANSACTION_REPOSITORY)
     private readonly transactionRepository: WagerTransactionRepository,
-
+    @Inject(OUTBOX_REPOSITORY)
+    private readonly outboxRepository: OutboxRepository,
     @Inject(TRANSACTION_MANAGER)
     private readonly transactionManager: TransactionManager,
   ) {}
 
-  async execute(input: OpenWalletInput): Promise<Wallet> {
+  async execute(
+    input: OpenWalletInput,
+    context?: EventContext,
+  ): Promise<Wallet> {
     const initialBalance = validateInput(input);
+    const eventContext = createEventContext(context);
 
     return this.transactionManager.runInTransaction(async () => {
       const existingWallet =
@@ -132,11 +144,23 @@ export class OpenWalletUseCase {
           createdAt: now,
         });
 
+        openingTransaction.setResultBalanceSnapshot(wallet.balance);
         openingTransaction.markProcessed(now);
 
         await this.transactionRepository.save(openingTransaction);
         await this.transactionManager.flush();
         await this.ledgerRepository.save(openingEntry);
+        await this.transactionManager.flush();
+        await persistIntegrationEvent(
+          this.outboxRepository,
+          WagerTransactionProcessed.from(openingTransaction, eventContext),
+          'WagerTransaction',
+        );
+        await persistIntegrationEvent(
+          this.outboxRepository,
+          WalletBalanceChanged.from(wallet, openingEntry, eventContext),
+          'Wallet',
+        );
       }
 
       return wallet;

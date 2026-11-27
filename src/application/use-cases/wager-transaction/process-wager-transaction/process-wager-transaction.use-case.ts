@@ -12,20 +12,30 @@ import { WagerTransactionFailureCode } from '../../../../domain/wager-transactio
 import { WagerTransactionKind } from '../../../../domain/wager-transaction/wager-transaction-kind';
 import { WagerTransactionStatus } from '../../../../domain/wager-transaction/wager-transaction-status';
 import { WagerTransaction } from '../../../../domain/wager-transaction/wager-transaction';
+import { WagerTransactionPendingReference } from '../../../../domain/messaging/events/wager-transaction-pending-reference.event';
+import { WagerTransactionProcessed } from '../../../../domain/messaging/events/wager-transaction-processed.event';
+import { WagerTransactionRejected } from '../../../../domain/messaging/events/wager-transaction-rejected.event';
+import { WalletBalanceChanged } from '../../../../domain/messaging/events/wallet-balance-changed.event';
+import type { EventContext } from '../../../../domain/messaging/events/event-context';
+import type { IntegrationEvent } from '../../../../domain/messaging/events/integration-event';
 import type { Wallet } from '../../../../domain/wallet/wallet';
 import type { WalletLedgerEntry } from '../../../../domain/wallet/wallet-ledger-entry';
 
+import { createEventContext } from '../../../events/create-event-context';
+import { persistIntegrationEvent } from '../../../events/persist-integration-event';
 import { ExternalTransactionConflictError } from '../../../errors/external-transaction-conflict.error';
 import { IdempotencyConflictError } from '../../../errors/idempotency-conflict.error';
 import { InvalidWagerTransactionInputError } from '../../../errors/invalid-wager-transaction-input.error';
 import { WalletNotFoundError } from '../../../errors/wallet-not-found.error';
 import {
   TRANSACTION_MANAGER,
+  OUTBOX_REPOSITORY,
   WALLET_LEDGER_REPOSITORY,
   WALLET_REPOSITORY,
   WAGER_TRANSACTION_REPOSITORY,
 } from '../../../ports/repositories/repository.tokens';
 import type { TransactionManager } from '../../../ports/transaction-manager';
+import type { OutboxRepository } from '../../../ports/repositories/outbox.repository';
 import type { WalletLedgerRepository } from '../../../ports/repositories/wallet-ledger.repository';
 import type { WalletRepository } from '../../../ports/repositories/wallet.repository';
 import type { WagerTransactionRepository } from '../../../ports/repositories/wager-transaction.repository';
@@ -36,6 +46,11 @@ import type { ProcessWagerTransactionResult } from './process-wager-transaction.
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const SUPPORTED_KINDS = new Set(Object.values(WagerTransactionKind));
 
+type PersistEvent = <T extends object>(
+  event: IntegrationEvent<T>,
+  aggregateType: string,
+) => Promise<void>;
+
 @Injectable()
 export class ProcessWagerTransactionUseCase {
   constructor(
@@ -45,15 +60,19 @@ export class ProcessWagerTransactionUseCase {
     private readonly ledgerRepository: WalletLedgerRepository,
     @Inject(WAGER_TRANSACTION_REPOSITORY)
     private readonly transactionRepository: WagerTransactionRepository,
+    @Inject(OUTBOX_REPOSITORY)
+    private readonly outboxRepository: OutboxRepository,
     @Inject(TRANSACTION_MANAGER)
     private readonly transactionManager: TransactionManager,
   ) {}
 
   async execute(
     input: ProcessWagerTransactionInput,
+    context?: EventContext,
   ): Promise<ProcessWagerTransactionResult> {
     const money = this.validateInput(input);
     const payloadHash = this.createPayloadHash(input, money);
+    const eventContext = createEventContext(context);
     const receivedAt = new Date();
     const transaction = WagerTransaction.create({
       id: randomUUID(),
@@ -70,6 +89,15 @@ export class ProcessWagerTransactionUseCase {
       referenceExternalTransactionId: input.referenceExternalTransactionId,
       createdAt: receivedAt,
     });
+    let outboxPersistenceAttempted = false;
+    const persistEvent: PersistEvent = async (event, aggregateType) => {
+      outboxPersistenceAttempted = true;
+      await persistIntegrationEvent(
+        this.outboxRepository,
+        event,
+        aggregateType,
+      );
+    };
 
     try {
       return await this.transactionManager.runInTransaction(async () => {
@@ -94,10 +122,18 @@ export class ProcessWagerTransactionUseCase {
           return this.toReplayResult(existingAfterLock);
         }
 
-        return this.processNewTransaction(transaction, wallet);
+        return this.processNewTransaction(
+          transaction,
+          wallet,
+          eventContext,
+          persistEvent,
+        );
       });
     } catch (error) {
-      if (!(error instanceof UniqueConstraintViolationException)) {
+      if (
+        !(error instanceof UniqueConstraintViolationException) ||
+        outboxPersistenceAttempted
+      ) {
         throw error;
       }
 
@@ -244,12 +280,16 @@ export class ProcessWagerTransactionUseCase {
   private async processNewTransaction(
     transaction: WagerTransaction,
     wallet: Wallet,
+    context: EventContext,
+    persistEvent: PersistEvent,
   ): Promise<ProcessWagerTransactionResult> {
     if (wallet.playerId !== transaction.playerId) {
       return this.reject(
         transaction,
         wallet,
         WagerTransactionFailureCode.WALLET_PLAYER_MISMATCH,
+        context,
+        persistEvent,
       );
     }
 
@@ -258,6 +298,8 @@ export class ProcessWagerTransactionUseCase {
         transaction,
         wallet,
         WagerTransactionFailureCode.CURRENCY_MISMATCH,
+        context,
+        persistEvent,
       );
     }
 
@@ -267,12 +309,23 @@ export class ProcessWagerTransactionUseCase {
       transaction.setResultBalanceSnapshot(wallet.balance);
       transaction.markPendingReference();
       await this.transactionRepository.save(transaction);
+      await this.transactionManager.flush();
+      await persistEvent(
+        WagerTransactionPendingReference.from(transaction, context, new Date()),
+        'WagerTransaction',
+      );
 
       return this.toResult(transaction, false);
     }
 
     if (referenceResult.kind === 'rejected') {
-      return this.reject(transaction, wallet, referenceResult.failureCode);
+      return this.reject(
+        transaction,
+        wallet,
+        referenceResult.failureCode,
+        context,
+        persistEvent,
+      );
     }
 
     const processedAt = new Date();
@@ -286,6 +339,11 @@ export class ProcessWagerTransactionUseCase {
       transaction.setResultBalanceSnapshot(wallet.balance);
       transaction.markProcessed(processedAt);
       await this.transactionRepository.save(transaction);
+      await this.transactionManager.flush();
+      await persistEvent(
+        WagerTransactionProcessed.from(transaction, context),
+        'WagerTransaction',
+      );
 
       return this.toResult(transaction, false);
     }
@@ -314,7 +372,13 @@ export class ProcessWagerTransactionUseCase {
             ? WagerTransactionFailureCode.ROLLBACK_INSUFFICIENT_FUNDS
             : WagerTransactionFailureCode.INSUFFICIENT_FUNDS;
 
-        return this.reject(transaction, wallet, failureCode);
+        return this.reject(
+          transaction,
+          wallet,
+          failureCode,
+          context,
+          persistEvent,
+        );
       }
 
       if (error instanceof MoneyOverflowError) {
@@ -322,6 +386,8 @@ export class ProcessWagerTransactionUseCase {
           transaction,
           wallet,
           WagerTransactionFailureCode.MONEY_OVERFLOW,
+          context,
+          persistEvent,
         );
       }
 
@@ -330,6 +396,8 @@ export class ProcessWagerTransactionUseCase {
           transaction,
           wallet,
           WagerTransactionFailureCode.CURRENCY_MISMATCH,
+          context,
+          persistEvent,
         );
       }
 
@@ -343,6 +411,15 @@ export class ProcessWagerTransactionUseCase {
     await this.transactionRepository.save(transaction);
     await this.transactionManager.flush();
     await this.ledgerRepository.save(ledgerEntry);
+    await this.transactionManager.flush();
+    await persistEvent(
+      WagerTransactionProcessed.from(transaction, context),
+      'WagerTransaction',
+    );
+    await persistEvent(
+      WalletBalanceChanged.from(wallet, ledgerEntry, context),
+      'Wallet',
+    );
 
     return this.toResult(transaction, false);
   }
@@ -477,10 +554,17 @@ export class ProcessWagerTransactionUseCase {
     transaction: WagerTransaction,
     wallet: Wallet,
     failureCode: WagerTransactionFailureCode,
+    context: EventContext,
+    persistEvent: PersistEvent,
   ): Promise<ProcessWagerTransactionResult> {
     transaction.setResultBalanceSnapshot(wallet.balance);
     transaction.reject(failureCode);
     await this.transactionRepository.save(transaction);
+    await this.transactionManager.flush();
+    await persistEvent(
+      WagerTransactionRejected.from(transaction, context, new Date()),
+      'WagerTransaction',
+    );
 
     return this.toResult(transaction, false);
   }

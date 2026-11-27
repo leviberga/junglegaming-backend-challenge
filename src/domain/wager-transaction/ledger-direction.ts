@@ -1,4 +1,1 @@
-export enum LedgerDirection {
-  CREDIT = 'CREDIT',
-  DEBIT = 'DEBIT',
-}
+export { LedgerDirection } from '../shared/ledger-direction';

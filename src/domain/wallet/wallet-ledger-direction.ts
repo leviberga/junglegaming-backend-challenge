@@ -1,1 +1,1 @@
-export type WalletLedgerDirection = 'CREDIT' | 'DEBIT';
+export type { LedgerDirection as WalletLedgerDirection } from '../shared/ledger-direction';
