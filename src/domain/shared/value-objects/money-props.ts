@@ -1,4 +1,4 @@
 export interface MoneyProps {
-    amount: string;
-    currency: string;
+  amount: string;
+  currency: string;
 }

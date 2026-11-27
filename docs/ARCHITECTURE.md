@@ -56,7 +56,7 @@ src/
 │   └── ...
 │
 ├── application/
-│   ├── ...
+│   └── ...
 │
 ├── infrastructure/
 │   ├── persistence/
@@ -149,7 +149,7 @@ A versão 4.12 foi fixada para evitar problemas de autenticação encontrados co
 
 O primeiro componente implementado do domínio é o Value Object `Money`.
 
-Ele representa um valor monetário associado a uma moeda e centraliza as regras de validação e operações aritméticas.
+Ele representa um valor monetário associado a uma moeda e centraliza as regras de validação, comparação e operações aritméticas.
 
 A implementação utiliza `decimal.js`, evitando erros de precisão comuns em operações com `number` do JavaScript.
 
@@ -170,6 +170,8 @@ O contrato é representado por `MoneyProps`, definido dentro do domínio.
 
 A entrada monetária utiliza strings para evitar perda de precisão antes mesmo de chegar ao Value Object.
 
+Também existe a factory `Money.zero(currency)`, utilizada para criar um valor monetário igual a zero na moeda informada.
+
 #### Validações
 
 O `Money` implementa as seguintes regras:
@@ -180,8 +182,10 @@ O `Money` implementa as seguintes regras:
 - Notação científica não é permitida.
 - Espaços e formatos monetários inválidos são rejeitados.
 - A moeda deve conter exatamente três letras maiúsculas.
+- O tamanho máximo da entrada monetária é de 64 caracteres.
 - O valor não pode ultrapassar o limite de `NUMERIC(19,2)`.
 - Zeros à esquerda são normalizados.
+- Resultados iguais a zero são normalizados internamente, evitando a representação de zero negativo.
 
 A representação serializada utiliza sempre duas casas decimais:
 
@@ -194,7 +198,7 @@ A representação serializada utiliza sempre duas casas decimais:
 
 #### Operações
 
-O Value Object disponibiliza operações como:
+O Value Object disponibiliza:
 
 - `add()`
 - `subtract()`
@@ -204,15 +208,26 @@ O Value Object disponibiliza operações como:
 - `isZero()`
 - `isPositive()`
 - `isNegative()`
+- `toString()`
 - `toJSON()`
 
 As operações retornam novas instâncias, preservando a imutabilidade do Value Object.
 
-A comparação e as operações aritméticas entre moedas diferentes são tratadas como erros de domínio.
+A comparação e as operações aritméticas entre moedas diferentes são tratadas como erros de domínio por meio de `CurrencyMismatchError`.
 
 Valores negativos podem existir como resultados intermediários de operações aritméticas, mas não podem ser criados diretamente pela API pública de construção do `Money`.
 
 O controle para impedir que uma carteira fique com saldo negativo será responsabilidade do domínio da carteira.
+
+#### Encapsulamento e invariantes
+
+O construtor da classe é privado, impedindo instanciação direta.
+
+A criação pública ocorre por `Money.from()`, que valida as propriedades recebidas.
+
+A factory interna `create()` também é privada e centraliza a verificação de overflow, garantindo que os resultados das operações aritméticas respeitem o limite financeiro definido.
+
+O Value Object mantém o valor decimal encapsulado e expõe sua representação serializada por `toJSON()`.
 
 #### Precisão e limites
 
@@ -220,7 +235,7 @@ O uso de `decimal.js` garante aritmética decimal adequada para valores financei
 
 A precisão interna de 40 dígitos não substitui a validação do limite de persistência. Os resultados também devem respeitar o intervalo suportado por `NUMERIC(19,2)`.
 
-Valores que ultrapassarem esse limite devem gerar `MoneyOverflowError`.
+Valores que ultrapassarem esse limite, tanto positivos quanto negativos, devem gerar `MoneyOverflowError`.
 
 ## 6. Erros de domínio
 
@@ -283,7 +298,7 @@ Uma mesma solicitação não pode produzir múltiplas movimentações financeira
 
 A estratégia deverá utilizar persistência de chaves de idempotência e validação de payloads.
 
-Valores monetários deverão ser normalizados antes da geração de hashes de payload. Assim, representações equivalentes como `25` e `25.00` não serão interpretadas como operações diferentes.
+Valores monetários deverão ser normalizados antes da geração de hashes de payload. Assim, representações equivalentes como `25`, `25.0` e `25.00` não serão interpretadas como operações diferentes.
 
 ### Inbox e Outbox
 
@@ -317,14 +332,24 @@ Os testes são organizados por responsabilidade, com foco em manter o domínio i
 
 Testam regras de negócio isoladamente, sem banco de dados ou serviços externos.
 
-O `Money` já possui testes cobrindo:
+O `Money` possui cobertura para:
 
 - Criação de valores inteiros e decimais.
-- Normalização de valores.
+- Normalização de valores e zeros à esquerda.
 - Validação de moeda.
 - Rejeição de valores inválidos.
-- Limites de magnitude.
+- Limites de magnitude e tamanho da entrada.
 - Tipos inválidos em runtime.
+- Operações de adição, subtração e negação.
+- Precisão em operações decimais.
+- Resultados negativos intermediários.
+- Detecção de overflow.
+- Comparações e igualdade entre valores.
+- Rejeição de operações entre moedas diferentes.
+- Imutabilidade dos operandos.
+- Serialização e conversão de volta para `Money`.
+
+A suíte atual possui **73 testes passando e nenhum teste falhando**.
 
 ### Testes de integração
 
@@ -371,8 +396,9 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 - [x] Validação de valores e moedas.
 - [x] Normalização e serialização monetária.
 - [x] Tratamento de overflow.
-- [x] Testes unitários iniciais do Money.
-- [ ] Operações aritméticas e comparações do Money com cobertura completa.
+- [x] Operações aritméticas do Money.
+- [x] Comparações e igualdade do Money.
+- [x] Testes unitários do Money — 73 testes passando.
 - [ ] Wallet Aggregate Root.
 - [ ] WagerTransaction.
 - [ ] WalletLedgerEntry.
