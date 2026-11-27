@@ -1,4 +1,3 @@
-
 import { Module } from '@nestjs/common';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { MikroOrmModule } from '@mikro-orm/nestjs';
@@ -8,6 +7,7 @@ import { ReflectMetadataProvider } from '@mikro-orm/decorators/legacy';
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
 import { HealthModule } from './health/health.module';
+import { OpenWalletModule } from './application/use-cases/wallet/open-wallet/open-wallet.module';
 
 import { WalletEntity } from './infrastructure/persistence/mikro-orm/entities/wallet.entity';
 import { WalletLedgerEntryEntity } from './infrastructure/persistence/mikro-orm/entities/wallet-ledger-entry.entity';
@@ -39,6 +39,7 @@ import { WagerTransactionEntity } from './infrastructure/persistence/mikro-orm/e
     }),
 
     HealthModule,
+    OpenWalletModule,
   ],
   controllers: [AppController],
   providers: [AppService],

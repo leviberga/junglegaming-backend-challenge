@@ -1,5 +1,4 @@
-import { Injectable } from '@nestjs/common';
-import { InjectEntityManager } from '@mikro-orm/nestjs';
+import { Inject, Injectable } from '@nestjs/common';
 import { EntityManager } from '@mikro-orm/postgresql';
 
 import type { WalletRepository } from '../../../../application/ports/repositories/wallet.repository';
@@ -10,7 +9,7 @@ import { WalletEntity } from '../entities/wallet.entity';
 @Injectable()
 export class MikroOrmWalletRepository implements WalletRepository {
   constructor(
-    @InjectEntityManager('default')
+    @Inject(EntityManager)
     private readonly em: EntityManager,
   ) {}
 

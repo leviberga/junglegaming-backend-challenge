@@ -4,17 +4,20 @@ import {
   WALLET_REPOSITORY,
   WALLET_LEDGER_REPOSITORY,
   WAGER_TRANSACTION_REPOSITORY,
+  TRANSACTION_MANAGER,
 } from '../../../application/ports/repositories/repository.tokens';
 
 import { MikroOrmWalletRepository } from './repositories/mikro-orm-wallet.repository';
 import { MikroOrmWalletLedgerRepository } from './repositories/mikro-orm-wallet-ledger.repository';
 import { MikroOrmWagerTransactionRepository } from './repositories/mikro-orm-wager-transaction.repository';
+import { MikroOrmTransactionManager } from './mikro-orm-transaction-manager';
 
 @Module({
   providers: [
     MikroOrmWalletRepository,
     MikroOrmWalletLedgerRepository,
     MikroOrmWagerTransactionRepository,
+    MikroOrmTransactionManager,
     {
       provide: WALLET_REPOSITORY,
       useExisting: MikroOrmWalletRepository,
@@ -27,11 +30,16 @@ import { MikroOrmWagerTransactionRepository } from './repositories/mikro-orm-wag
       provide: WAGER_TRANSACTION_REPOSITORY,
       useExisting: MikroOrmWagerTransactionRepository,
     },
+    {
+      provide: TRANSACTION_MANAGER,
+      useExisting: MikroOrmTransactionManager,
+    },
   ],
   exports: [
     WALLET_REPOSITORY,
     WALLET_LEDGER_REPOSITORY,
     WAGER_TRANSACTION_REPOSITORY,
+    TRANSACTION_MANAGER,
   ],
 })
 export class MikroOrmPersistenceModule {}

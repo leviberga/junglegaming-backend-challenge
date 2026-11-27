@@ -1,5 +1,4 @@
-import { Injectable } from '@nestjs/common';
-import { InjectEntityManager } from '@mikro-orm/nestjs';
+import { Inject, Injectable } from '@nestjs/common';
 import { EntityManager } from '@mikro-orm/postgresql';
 
 import type { WagerTransactionRepository } from '../../../../application/ports/repositories/wager-transaction.repository';
@@ -9,11 +8,9 @@ import type { WagerTransactionProps } from '../../../../domain/wager-transaction
 import { WagerTransactionEntity } from '../entities/wager-transaction.entity';
 
 @Injectable()
-export class MikroOrmWagerTransactionRepository
-  implements WagerTransactionRepository
-{
+export class MikroOrmWagerTransactionRepository implements WagerTransactionRepository {
   constructor(
-    @InjectEntityManager('default')
+    @Inject(EntityManager)
     private readonly em: EntityManager,
   ) {}
 
@@ -100,8 +97,7 @@ export class MikroOrmWagerTransactionRepository
         amount: entity.amount,
         currency: entity.currency,
       }),
-      referenceExternalTransactionId:
-        entity.referenceExternalTransactionId,
+      referenceExternalTransactionId: entity.referenceExternalTransactionId,
       referenceTransactionId: entity.referenceTransactionId,
       failureCode: entity.failureCode,
       createdAt: entity.createdAt,
