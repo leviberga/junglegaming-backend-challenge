@@ -97,6 +97,12 @@ export class Money {
         return this.amount.isNegative();
     }
 
+    negate(): Money {
+        const result = this.amount.negated();
+
+        return Money.create(result, this.currency);
+    }
+
     toString(): string {
         const { amount, currency } = this.toJSON();
 

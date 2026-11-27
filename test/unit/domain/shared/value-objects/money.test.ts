@@ -350,4 +350,48 @@ describe('Money', () => {
         expect(result).not.toBe(second);
     });
 });
+
+describe('negate', () => {
+    it('should negate a positive value', () => {
+        const money = Money.from({ amount: '25.00', currency: 'BRL' });
+
+        expect(money.negate().toJSON().amount).toBe('-25.00');
+    });
+
+    it('should negate a negative value', () => {
+        const money = Money.zero('BRL').subtract(
+            Money.from({ amount: '25.00', currency: 'BRL' }),
+        );
+
+        expect(money.negate().toJSON().amount).toBe('25.00');
+    });
+
+    it('should preserve zero when negating', () => {
+        const money = Money.zero('BRL');
+
+        expect(money.negate().toJSON().amount).toBe('0.00');
+    });
+
+    it('should allow negating the negative maximum supported amount', () => {
+        const maximum = Money.from({
+            amount: '99999999999999999.99',
+            currency: 'BRL',
+        });
+
+        const negativeMaximum = Money.zero('BRL').subtract(maximum);
+
+        expect(negativeMaximum.negate().toJSON().amount)
+            .toBe('99999999999999999.99');
+    });
+
+    it('should not mutate the original instance', () => {
+        const money = Money.from({ amount: '25.00', currency: 'BRL' });
+        const snapshot = money.toJSON();
+
+        const result = money.negate();
+
+        expect(money.toJSON()).toEqual(snapshot);
+        expect(result).not.toBe(money);
+    });
+});
 });
