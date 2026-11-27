@@ -1,0 +1,152 @@
+
+import { describe, it, expect } from 'bun:test';
+
+import { Money } from '../../../../../src/domain/shared/value-objects/money';
+import type { MoneyProps } from '../../../../../src/domain/shared/value-objects/money-props';
+import { InvalidMoneyError } from '../../../../../src/domain/shared/errors/invalid-money.error';
+import { MoneyOverflowError } from '../../../../../src/domain/shared/errors/money-overflow.error';
+
+describe('Money', () => {
+    describe('from', () => {
+        it('should create money from an integer string', () => {
+            const money = Money.from({ amount: '25', currency: 'BRL' });
+
+            expect(money.toJSON().amount).toBe('25.00');
+        });
+
+        it('should create money from a decimal string', () => {
+            const money = Money.from({ amount: '25.5', currency: 'BRL' });
+
+            expect(money.toJSON().amount).toBe('25.50');
+        });
+
+        it('should accept an amount with two decimal places', () => {
+            const money = Money.from({ amount: '25.00', currency: 'BRL' });
+
+            expect(money.toJSON().amount).toBe('25.00');
+        });
+
+        it('should return the currency', () => {
+            const money = Money.from({ amount: '25.00', currency: 'BRL' });
+
+            expect(money.currency).toBe('BRL');
+            expect(money.toJSON().currency).toBe('BRL');
+        });
+
+        it('should create money from zero', () => {
+            const money = Money.from({ amount: '0', currency: 'BRL' });
+
+            expect(money.toJSON().amount).toBe('0.00');
+        });
+
+        it('should normalize leading zeros', () => {
+            const money = Money.from({
+                amount: '0000000000000000000025.00',
+                currency: 'BRL',
+            });
+
+            expect(money.toJSON().amount).toBe('25.00');
+        });
+
+        it('should reject negative amounts', () => {
+            expect(() =>
+                Money.from({ amount: '-10', currency: 'BRL' }),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should reject negative zero', () => {
+            expect(() =>
+                Money.from({ amount: '-0.00', currency: 'BRL' }),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should reject more than two decimal places', () => {
+            expect(() =>
+                Money.from({ amount: '1.001', currency: 'BRL' }),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should reject scientific notation', () => {
+            expect(() =>
+                Money.from({ amount: '1e3', currency: 'BRL' }),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should reject empty strings', () => {
+            expect(() =>
+                Money.from({ amount: '', currency: 'BRL' }),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should reject amounts with leading or trailing whitespace', () => {
+            for (const amount of [' 1.00', '1.00 ', '25.00\n']) {
+                expect(() =>
+                    Money.from({ amount, currency: 'BRL' }),
+                ).toThrow(InvalidMoneyError);
+            }
+        });
+
+        it('should reject invalid decimal formats', () => {
+            for (const amount of ['.5', '5.', '+5.00', '1,00']) {
+                expect(() =>
+                    Money.from({ amount, currency: 'BRL' }),
+                ).toThrow(InvalidMoneyError);
+            }
+        });
+
+        it('should reject non-ASCII digits', () => {
+            expect(() =>
+                Money.from({ amount: '١٢.٠٠', currency: 'BRL' }),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should reject invalid currency codes', () => {
+            for (const currency of ['brl', 'BR', 'BRLL', '', ' BRL']) {
+                expect(() =>
+                    Money.from({ amount: '10.00', currency }),
+                ).toThrow(InvalidMoneyError);
+            }
+        });
+
+        it('should reject non-string amounts at runtime', () => {
+            for (const amount of [123, null, undefined, { value: '10' }]) {
+                expect(() =>
+                    Money.from({
+                        amount,
+                        currency: 'BRL',
+                    } as unknown as MoneyProps),
+                ).toThrow(InvalidMoneyError);
+            }
+        });
+
+        it('should reject null properties', () => {
+            expect(() =>
+                Money.from(null as unknown as MoneyProps),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should reject array properties', () => {
+            expect(() =>
+                Money.from([] as unknown as MoneyProps),
+            ).toThrow(InvalidMoneyError);
+        });
+
+        it('should accept the maximum supported amount', () => {
+            const money = Money.from({
+                amount: '99999999999999999.99',
+                currency: 'BRL',
+            });
+
+            expect(money.toJSON().amount).toBe('99999999999999999.99');
+        });
+
+        it('should reject amounts above the maximum supported value', () => {
+            expect(() =>
+                Money.from({
+                    amount: '100000000000000000.00',
+                    currency: 'BRL',
+                }),
+            ).toThrow(MoneyOverflowError);
+        });
+    });
+});

@@ -1,223 +1,405 @@
-# Decisões de Arquitetura
+# Architecture — Distributed Wagering Processor
 
-## 1. Visão Geral do Projeto
+## 1. Visão geral
 
-Este projeto consiste em um processador distribuído de apostas (*Distributed Wagering Processor*), desenvolvido para gerenciar operações de carteira e transações de apostas com garantias de consistência.
+Este projeto implementa um **Distributed Wagering Processor**, um backend responsável por processar operações financeiras relacionadas a carteiras e apostas em um ambiente distribuído.
 
-As principais prioridades arquiteturais são:
+O principal objetivo é garantir integridade financeira mesmo diante de concorrência, reprocessamento de mensagens, falhas de infraestrutura e execução simultânea em múltiplas instâncias.
 
-- Precisão e integridade financeira.
-- Consistência transacional entre saldos e registros do ledger.
-- Idempotência persistente.
-- Processamento concorrente seguro.
-- Processamento assíncrono de mensagens.
-- Tratamento confiável de falhas e novas tentativas.
-- Separação clara entre domínio e infraestrutura.
+O projeto prioriza:
 
-O desenvolvimento será realizado incrementalmente, validando a infraestrutura e as decisões técnicas antes da implementação das regras de negócio.
+- Consistência e integridade financeira.
+- Idempotência de operações.
+- Segurança em operações concorrentes.
+- Processamento assíncrono e resiliente.
+- Separação de responsabilidades e isolamento do domínio.
+- Testabilidade e observabilidade.
 
-## 2. Runtime e Linguagem
+A arquitetura será desenvolvida incrementalmente, começando pela fundação técnica e pelo domínio, antes da implementação dos fluxos de processamento.
 
-### Bun
+## 2. Stack tecnológica
 
-O Bun foi escolhido como runtime JavaScript/TypeScript, gerenciador de pacotes e executor de testes.
+| Tecnologia | Responsabilidade |
+|---|---|
+| Bun 1.x | Runtime e execução de testes |
+| TypeScript | Linguagem principal, com strict mode |
+| NestJS | Framework e organização da aplicação |
+| PostgreSQL 17 | Persistência relacional |
+| MikroORM 7 | Mapeamento objeto-relacional |
+| Docker Compose | Ambiente local de infraestrutura |
+| LocalStack | Emulação local de serviços AWS, incluindo SQS |
+| decimal.js | Aritmética decimal para valores financeiros |
+| Bun Test | Testes automatizados |
 
-Motivos:
-- Instalação e execução rápidas.
-- Suporte nativo a TypeScript.
-- Test runner integrado.
-- Menor complexidade de ferramentas.
+### Decisões sobre o runtime
 
-As dependências são gerenciadas pelo Bun, e o arquivo `bun.lock` é versionado para preservar a reprodutibilidade das dependências.
+O Bun foi escolhido como runtime e test runner do projeto.
 
-### TypeScript
+O Jest padrão do NestJS foi removido, e os testes utilizam a API nativa do Bun Test, com imports explícitos de `bun:test`.
 
-O projeto utiliza TypeScript com o modo `strict` habilitado.
+O TypeScript utiliza `strict` mode, mantendo verificações rigorosas de tipos e inicialização de propriedades.
 
-A tipagem estrita ajuda a prevenir operações inseguras e torna os contratos do domínio mais explícitos.
+## 3. Organização arquitetural
 
-A opção `strictPropertyInitialization` permanece habilitada, em vez de ser desativada para acomodar o código gerado pelo framework.
+O projeto segue princípios de Domain-Driven Design (DDD), separando o domínio das tecnologias e mecanismos externos.
 
-## 3. Framework Backend
+A estrutura planejada é:
 
-### NestJS
+```text
+src/
+├── domain/
+│   ├── shared/
+│   │   ├── errors/
+│   │   └── value-objects/
+│   ├── wallet/
+│   ├── wager/
+│   └── ...
+│
+├── application/
+│   ├── ...
+│
+├── infrastructure/
+│   ├── persistence/
+│   ├── messaging/
+│   └── ...
+│
+├── health/
+│
+├── app.module.ts
+└── main.ts
 
-O NestJS foi escolhido como framework backend devido à sua arquitetura modular e ao seu sistema de injeção de dependências.
+test/
+├── unit/
+│   └── domain/
+└── ...
 
-Sua organização baseada em módulos permite separar responsabilidades de maneira clara conforme o sistema cresce.
+docs/
+├── ARCHITECTURE.md
+└── CHALLENGE.md
+```
 
-A integração inicial foi validada com Bun, incluindo:
-- Inicialização da aplicação.
-- Registro de controllers e services.
-- Injeção de dependências por construtor.
-- Execução de endpoints HTTP.
+A estrutura será expandida conforme os módulos forem implementados.
 
-## 4. Testes
+### Domain
 
-### Bun Test
+Contém as regras de negócio e os conceitos fundamentais do sistema.
 
-O test runner nativo do Bun foi escolhido em substituição ao Jest.
+Não deve depender de NestJS, MikroORM, PostgreSQL ou serviços externos.
 
-Motivos:
-- Integração nativa com o runtime escolhido.
-- Menos configurações e dependências.
-- Suporte a TypeScript.
-- Possibilidade de executar testes unitários e de integração.
+### Application
 
-A suíte inicial de testes foi executada com sucesso utilizando `bun test`.
+Responsável por orquestrar os casos de uso, coordenando o domínio e as abstrações necessárias para executar operações.
 
-Os testes automatizados serão utilizados para validar regras de negócio, comportamento transacional, concorrência e integração com a infraestrutura.
+### Infrastructure
 
-## 5. Banco de Dados e ORM
+Implementa os detalhes técnicos, como persistência, integração com mensageria e comunicação com serviços externos.
+
+### Presentation
+
+A camada de entrada HTTP será implementada utilizando controllers e DTOs do NestJS, mantendo as regras de negócio fora dos controllers.
+
+## 4. Infraestrutura e persistência
 
 ### PostgreSQL
 
-O PostgreSQL foi escolhido como banco de dados relacional principal.
+O PostgreSQL é o banco de dados principal.
 
-Ele será responsável por persistir:
-- Carteiras (*Wallets*).
-- Transações de apostas.
-- Registros financeiros do ledger.
-- Registros de Inbox.
-- Registros de Outbox.
+A persistência será utilizada para armazenar carteiras, transações, registros financeiros e informações necessárias à idempotência e ao processamento assíncrono.
 
-As transações e os mecanismos de lock do PostgreSQL serão fundamentais para manter a consistência durante operações concorrentes sobre uma mesma carteira.
+Valores monetários persistidos utilizarão `NUMERIC(19,2)`, evitando os problemas de precisão associados a tipos de ponto flutuante.
+
+O limite positivo desse tipo é:
+
+```text
+99999999999999999.99
+```
 
 ### MikroORM
 
-O MikroORM foi escolhido como ORM do projeto.
+O MikroORM é utilizado como camada de persistência.
 
-Os principais motivos foram:
-- Abstrações explícitas de Unit of Work e Identity Map.
-- Gerenciamento de transações por meio de `em.transactional()`.
-- Suporte a locks pessimistas e otimistas.
-- Familiaridade conceitual com JPA/Hibernate.
-- Maior alinhamento com o modelo de domínio e as necessidades de persistência do projeto.
+A integração com NestJS é realizada por meio de `@mikro-orm/nestjs`, com configuração centralizada no `AppModule`.
 
-O TypeORM também foi considerado. Embora ofereça suporte a transações e mecanismos de lock, as abstrações do MikroORM foram consideradas mais alinhadas aos requisitos arquiteturais do projeto.
+As configurações de conexão são carregadas por variáveis de ambiente:
 
-### Validação da integração
-
-A integração inicial do MikroORM foi validada utilizando:
-
-- MikroORM Core 7.2.12.
-- MikroORM PostgreSQL Driver 7.2.12.
-- MikroORM Decorators 7.2.12.
-- MikroORM NestJS 7.1.0.
-- Configuração do NestJS por meio de variáveis de ambiente.
-
-A aplicação conseguiu estabelecer uma conexão com o PostgreSQL através do MikroORM e executar a consulta:
-
-```sql
-SELECT 1 AS result;
+```env
+DB_HOST=
+DB_PORT=
+DB_NAME=
+DB_USER=
+DB_PASSWORD=
 ```
 
-O `EntityManager` também foi injetado com sucesso em um service do NestJS.
+O domínio não deve importar entidades ou dependências do MikroORM.
 
-O mapeamento dos metadados de entidades foi validado utilizando uma entidade temporária chamada `OrmProbe`. A aplicação identificou corretamente o nome da entidade, o nome da tabela e as propriedades mapeadas.
+### Docker Compose
 
-Essa validação confirmou o funcionamento dos decorators e do metadata provider no ambiente Bun + NestJS.
+O ambiente local utiliza Docker Compose para executar:
 
-O pacote CLI do MikroORM foi instalado como dependência de desenvolvimento. A configuração atual da conexão está centralizada no `MikroOrmModule.forRootAsync()` dentro do módulo principal do NestJS, em vez de utilizar um arquivo de configuração independente para o CLI.
+- PostgreSQL 17 Alpine.
+- LocalStack 4.12.
 
-As migrations e as entidades reais do domínio ainda não foram implementadas.
+O LocalStack é utilizado para simular serviços AWS durante o desenvolvimento, especialmente o SQS.
 
-## 6. Infraestrutura Local
+A versão 4.12 foi fixada para evitar problemas de autenticação encontrados com a imagem `latest` no ambiente local.
 
-O Docker Compose é utilizado para disponibilizar a infraestrutura necessária ao desenvolvimento e aos testes de integração.
+## 5. Domínio financeiro
 
-### PostgreSQL
+### Money — Value Object
 
-- Imagem: `postgres:17-alpine`.
-- Banco de dados: `wagering`.
-- Volume Docker para persistência dos dados.
-- Health check utilizando `pg_isready`.
+O primeiro componente implementado do domínio é o Value Object `Money`.
 
-### LocalStack
+Ele representa um valor monetário associado a uma moeda e centraliza as regras de validação e operações aritméticas.
 
-- Imagem: `localstack/localstack:4.12`.
-- Serviço: SQS.
-- Utilizado para emular o AWS SQS localmente.
-- Disponibilizado na porta 4566.
+A implementação utiliza `decimal.js`, evitando erros de precisão comuns em operações com `number` do JavaScript.
 
-A versão 4.12 do LocalStack foi escolhida para evitar a exigência de autenticação encontrada durante a utilização da imagem `latest`. Ela está sendo utilizada como dependência de desenvolvimento local, não como recomendação para produção.
+A configuração utiliza uma instância isolada criada com `Decimal.clone()`, com precisão de 40 dígitos significativos.
 
-### Variáveis de ambiente
+#### API
 
-As configurações são fornecidas por variáveis de ambiente.
+A criação utiliza um objeto de propriedades:
 
-- `.env` contém os valores locais de desenvolvimento e é ignorado pelo Git.
-- `.env.example` documenta as variáveis necessárias e é versionado no repositório.
+```typescript
+Money.from({
+    amount: '25.00',
+    currency: 'BRL',
+});
+```
 
-## 7. Princípios Arquiteturais e do Domínio
+O contrato é representado por `MoneyProps`, definido dentro do domínio.
 
-O domínio principal será desenvolvido em torno de conceitos e invariantes explícitos.
+A entrada monetária utiliza strings para evitar perda de precisão antes mesmo de chegar ao Value Object.
 
-### Dinheiro
+#### Validações
 
-Valores monetários nunca devem depender de operações com ponto flutuante.
+O `Money` implementa as seguintes regras:
 
-A implementação utilizará uma representação decimal exata para evitar erros de precisão em cálculos financeiros.
+- `amount` deve ser uma string.
+- Valores negativos não são permitidos na criação pública.
+- São aceitos valores inteiros ou com até duas casas decimais.
+- Notação científica não é permitida.
+- Espaços e formatos monetários inválidos são rejeitados.
+- A moeda deve conter exatamente três letras maiúsculas.
+- O valor não pode ultrapassar o limite de `NUMERIC(19,2)`.
+- Zeros à esquerda são normalizados.
+
+A representação serializada utiliza sempre duas casas decimais:
+
+```json
+{
+    "amount": "25.00",
+    "currency": "BRL"
+}
+```
+
+#### Operações
+
+O Value Object disponibiliza operações como:
+
+- `add()`
+- `subtract()`
+- `negate()`
+- `equals()`
+- `isLessThan()`
+- `isZero()`
+- `isPositive()`
+- `isNegative()`
+- `toJSON()`
+
+As operações retornam novas instâncias, preservando a imutabilidade do Value Object.
+
+A comparação e as operações aritméticas entre moedas diferentes são tratadas como erros de domínio.
+
+Valores negativos podem existir como resultados intermediários de operações aritméticas, mas não podem ser criados diretamente pela API pública de construção do `Money`.
+
+O controle para impedir que uma carteira fique com saldo negativo será responsabilidade do domínio da carteira.
+
+#### Precisão e limites
+
+O uso de `decimal.js` garante aritmética decimal adequada para valores financeiros.
+
+A precisão interna de 40 dígitos não substitui a validação do limite de persistência. Os resultados também devem respeitar o intervalo suportado por `NUMERIC(19,2)`.
+
+Valores que ultrapassarem esse limite devem gerar `MoneyOverflowError`.
+
+## 6. Erros de domínio
+
+Os erros específicos do domínio herdam de `DomainError`.
+
+Estrutura atual:
+
+```text
+domain/shared/errors/
+├── domain.error.ts
+├── invalid-money.error.ts
+├── currency-mismatch.error.ts
+└── money-overflow.error.ts
+```
+
+Cada erro possui um código identificador estável:
+
+| Erro | Código |
+|---|---|
+| `InvalidMoneyError` | `INVALID_MONEY` |
+| `CurrencyMismatchError` | `CURRENCY_MISMATCH` |
+| `MoneyOverflowError` | `MONEY_OVERFLOW` |
+
+A hierarquia permite identificar erros de negócio sem acoplar o domínio a exceções HTTP ou mecanismos específicos do NestJS.
+
+O tratamento e o mapeamento desses erros para respostas HTTP ou falhas de processamento serão responsabilidade das camadas externas.
+
+## 7. Integridade financeira e processamento distribuído
+
+As próximas etapas do domínio e da aplicação deverão implementar os seguintes conceitos:
 
 ### Wallet
 
-A Wallet atuará como Aggregate Root, protegendo suas próprias invariantes de negócio.
+Aggregate Root responsável pelo saldo e pelas operações financeiras de uma carteira.
 
-O saldo de uma carteira nunca poderá ficar negativo.
+Deverá garantir invariantes como:
 
-### Ledger
+- Impedir saldo negativo.
+- Validar moeda das operações.
+- Coordenar alterações de saldo.
+- Preservar a consistência das operações concorrentes.
 
-Os registros do ledger serão somente de inclusão (*append-only*).
+### WagerTransaction
 
-O ledger fornecerá um histórico auditável das operações financeiras e servirá como base para reconciliação dos saldos.
+Representa uma operação de aposta e seu ciclo de vida.
+
+Deverá controlar estados e transições válidas, evitando processamento duplicado ou transições inconsistentes.
+
+### WalletLedgerEntry
+
+Representa os registros financeiros imutáveis das movimentações de uma carteira.
+
+O ledger será a trilha de auditoria das operações financeiras, permitindo rastrear alterações de saldo.
 
 ### Idempotência
 
-A idempotência deverá ser persistente e não depender de estado armazenado em memória.
+Operações financeiras devem ser idempotentes.
 
-O padrão Inbox será utilizado para impedir o processamento duplicado de mensagens.
+Uma mesma solicitação não pode produzir múltiplas movimentações financeiras quando for recebida ou processada repetidamente.
 
-### Consistência transacional
+A estratégia deverá utilizar persistência de chaves de idempotência e validação de payloads.
 
-Atualizações de carteiras, registros do ledger e registros relevantes de Inbox/Outbox deverão ser persistidos atomicamente na mesma transação do banco de dados, sempre que exigido pela operação de negócio.
+Valores monetários deverão ser normalizados antes da geração de hashes de payload. Assim, representações equivalentes como `25` e `25.00` não serão interpretadas como operações diferentes.
 
-### Concorrência
+### Inbox e Outbox
 
-O sistema deverá lidar com segurança com operações concorrentes, incluindo múltiplas instâncias da aplicação processando operações sobre a mesma carteira.
+O padrão Inbox/Outbox será utilizado para aumentar a confiabilidade do processamento assíncrono.
 
-A integridade deverá depender de garantias do banco de dados, e não de locks locais ao processo.
+- **Inbox:** registra mensagens recebidas e auxilia no controle de duplicidade.
+- **Outbox:** registra eventos que precisam ser publicados, permitindo coordenar alterações no banco e publicação de mensagens.
 
-### Processamento assíncrono
+A implementação deverá considerar o padrão Transactional Outbox, evitando inconsistências entre transações no banco e publicação no SQS.
 
-O SQS será utilizado para entrega assíncrona de mensagens.
+### SQS e workers
 
-O fluxo de processamento deverá considerar entrega *at-least-once*, mensagens duplicadas, novas tentativas e tratamento de mensagens em Dead Letter Queue (DLQ).
+O SQS será utilizado para desacoplar a entrada de operações do processamento assíncrono.
 
-O padrão Outbox garantirá a consistência entre as alterações no banco de dados e a intenção de publicar mensagens.
+Os workers deverão considerar:
 
-## 8. Direcionamento Arquitetural
+- Processamento idempotente.
+- Retries controlados.
+- Tratamento de falhas.
+- Dead Letter Queue (DLQ).
+- Concorrência entre múltiplas instâncias.
+- Observabilidade do processamento.
 
-O projeto evoluirá para uma estrutura modular com separação clara entre:
+## 8. Estratégia de testes
 
-- **Domain:** entidades, Value Objects, Aggregates, contratos de repositório e regras de negócio.
-- **Application:** casos de uso, orquestração e limites transacionais.
-- **Infrastructure:** persistência, mapeamentos ORM, integração com SQS e serviços externos.
-- **Web:** controllers HTTP, DTOs de entrada e saída e responsabilidades relacionadas à API.
+O projeto utiliza Bun Test.
 
-A implementação priorizará a correção do domínio e as garantias transacionais, evitando abstrações prematuras.
+Os testes são organizados por responsabilidade, com foco em manter o domínio independente da infraestrutura.
 
-## 9. Estado Atual da Implementação
+### Testes unitários
 
-A fundação técnica do projeto foi estabelecida:
+Testam regras de negócio isoladamente, sem banco de dados ou serviços externos.
 
-- Runtime Bun e gerenciamento de dependências.
-- Aplicação NestJS executando com Bun.
-- TypeScript com modo strict habilitado.
-- Bun Test em substituição ao Jest.
-- Injeção de dependências do NestJS validada.
-- Docker Compose com PostgreSQL e LocalStack.
-- MikroORM integrado ao NestJS.
-- Conexão com PostgreSQL validada através do MikroORM.
-- Mapeamento de metadados de entidades validado no Bun.
+O `Money` já possui testes cobrindo:
 
-As próximas etapas serão voltadas à implementação do modelo de domínio, mapeamentos de persistência, migrations e fluxo de processamento de apostas.
+- Criação de valores inteiros e decimais.
+- Normalização de valores.
+- Validação de moeda.
+- Rejeição de valores inválidos.
+- Limites de magnitude.
+- Tipos inválidos em runtime.
+
+### Testes de integração
+
+Serão utilizados para validar componentes que dependem de infraestrutura, especialmente persistência e mensageria.
+
+### Testes de concorrência e idempotência
+
+Deverão validar cenários com múltiplas solicitações simultâneas, reprocessamento de mensagens e consistência do saldo.
+
+### Testes do módulo Health
+
+Os testes do módulo Health utilizam mocks para isolar suas dependências.
+
+O controller recebe um `HealthService` simulado, enquanto o service recebe um `EntityManager` simulado.
+
+Dessa forma, os testes unitários não precisam de uma conexão real com PostgreSQL.
+
+## 9. Estado atual do desenvolvimento
+
+### Fase 1 — Fundação técnica
+
+**Concluída.**
+
+- [x] Projeto NestJS criado.
+- [x] Bun configurado como runtime.
+- [x] TypeScript strict habilitado.
+- [x] Jest removido e Bun Test configurado.
+- [x] Docker Compose configurado.
+- [x] PostgreSQL disponível no ambiente local.
+- [x] LocalStack disponível no ambiente local.
+- [x] MikroORM integrado ao NestJS.
+- [x] Configuração do banco via variáveis de ambiente.
+- [x] Endpoint de health check do banco implementado.
+- [x] Testes do módulo Health adaptados ao Bun Test.
+
+### Fase 2 — Domínio puro
+
+**Em andamento.**
+
+- [x] Hierarquia inicial de erros de domínio.
+- [x] `MoneyProps`.
+- [x] `Money` Value Object.
+- [x] Integração com `decimal.js`.
+- [x] Validação de valores e moedas.
+- [x] Normalização e serialização monetária.
+- [x] Tratamento de overflow.
+- [x] Testes unitários iniciais do Money.
+- [ ] Operações aritméticas e comparações do Money com cobertura completa.
+- [ ] Wallet Aggregate Root.
+- [ ] WagerTransaction.
+- [ ] WalletLedgerEntry.
+- [ ] Testes das regras de negócio dos agregados.
+
+### Próximas fases
+
+- Implementação dos casos de uso.
+- Persistência das entidades e mapeamentos do MikroORM.
+- Concorrência e integridade transacional.
+- Idempotência persistente.
+- Inbox e Outbox.
+- Integração com SQS.
+- Workers e processamento assíncrono.
+- Retries e DLQ.
+- Testes de integração, concorrência e resiliência.
+- Observabilidade.
+
+## 10. Princípios de implementação
+
+Durante o desenvolvimento, serão mantidos os seguintes princípios:
+
+1. Regras financeiras pertencem ao domínio.
+2. O domínio não depende de frameworks ou infraestrutura.
+3. Valores monetários não utilizam `number` como representação principal.
+4. Operações financeiras devem ser seguras contra duplicidade.
+5. Alterações de saldo devem preservar invariantes mesmo sob concorrência.
+6. Persistência e publicação de eventos devem ser coordenadas de maneira confiável.
+7. Testes devem validar comportamento, não apenas instanciação de classes.
+8. Decisões arquiteturais relevantes devem ser documentadas conforme o projeto evolui.
