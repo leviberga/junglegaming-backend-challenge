@@ -430,12 +430,17 @@ Os códigos de rejeição definidos em `WagerTransactionFailureCode` são `INSUF
 
 ### Inbox e Outbox
 
-O padrão Inbox/Outbox será utilizado para aumentar a confiabilidade do processamento assíncrono.
+#### Persistência — A2.1
 
-- **Inbox:** registra mensagens recebidas e auxilia no controle de duplicidade.
-- **Outbox:** registra eventos que precisam ser publicados, permitindo coordenar alterações no banco e publicação de mensagens.
+Os modelos `InboxMessage` e `OutboxMessage` e seus repositórios são independentes do MikroORM e do provedor de mensageria. As entidades PostgreSQL e os repositórios MikroORM ficam na infraestrutura; `MikroOrmPersistenceModule` registra as portas e ambas as implementações usam o `EntityManager` do contexto Nest.
 
-A implementação deverá considerar o padrão Transactional Outbox, evitando inconsistências entre transações no banco e publicação no SQS.
+- **Inbox:** a identidade persistida é única por `(consumerName, messageId)`. Cada registro mantém o hash SHA-256 em hexadecimal minúsculo, o payload original em JSONB, o recebimento e, quando aplicável, o processamento. Ao encontrar a identidade existente, o consumidor precisa comparar o hash: payload diferente é conflito, não replay válido. A constraint única também resolve corridas entre instâncias.
+- **Outbox:** `eventId` é único; tipo/versão, aggregate, payload JSONB, correlation/causation, datas, tentativas, próxima tentativa, publicação, lease e último erro são persistidos. Checks protegem versão, tentativas, formato do payload e consistência do lease. Um índice parcial cobre mensagens não publicadas para consulta por vencimento.
+- `findDueUnpublished` é uma consulta, não uma reivindicação: não bloqueia linhas nem atribui lease. Não deve ser usada por publishers concorrentes para publicar diretamente. O claim atômico com `FOR UPDATE SKIP LOCKED` e atualização de lease pertence à etapa futura.
+- Valores monetários em payloads de integração devem usar `MoneyProps` (`amount` decimal como string e `currency`), nunca `number`.
+- As gravações dos repositórios participam da mesma transação PostgreSQL quando chamadas pelo mesmo `EntityManager` dentro de `TransactionManager.runInTransaction()`. A2.1 fornece essa persistência compartilhada, mas ainda não altera o caso de uso financeiro A1 nem grava eventos financeiros.
+
+Esta etapa não inclui publisher, polling, worker, consumer SQS, retries automáticos, DLQ ou claim concorrente. A publicação somente será adicionada quando o claim puder proteger publishers concorrentes e garantir recuperação por lease.
 
 ### SQS e workers
 
@@ -527,7 +532,7 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 
 ### Estado atual da suíte
 
-A suíte completa possui **182 testes passando e nenhum teste falhando**.
+A suíte completa possui **205 testes passando e nenhum teste falhando**.
 
 ## 9. Estado atual do desenvolvimento
 
@@ -598,13 +603,14 @@ A suíte completa possui **182 testes passando e nenhum teste falhando**.
 - [x] Testes unitários e integração PostgreSQL para concorrência, idempotência e rollback.
 - [x] Documentação das decisões e dos limites desta etapa.
 
-**Suíte atual: 182 testes passando e nenhum teste falhando.**
+**Suíte atual: 205 testes passando e nenhum teste falhando.**
 
 ### Próximas fases
 
 - API HTTP e mapeamento consistente de erros para respostas.
 - Worker e retries de transações `PENDING_REFERENCE`.
-- Inbox e Outbox.
+- Integração transacional de Inbox/Outbox ao processamento.
+- Claim concorrente da Outbox e publisher com recuperação por lease.
 - Integração com SQS.
 - DLQ e política de retentativas de mensagens.
 - Reconciliação e consultas.

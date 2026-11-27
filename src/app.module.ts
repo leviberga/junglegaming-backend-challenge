@@ -13,6 +13,8 @@ import { ProcessWagerTransactionModule } from './application/use-cases/wager-tra
 import { WalletEntity } from './infrastructure/persistence/mikro-orm/entities/wallet.entity';
 import { WalletLedgerEntryEntity } from './infrastructure/persistence/mikro-orm/entities/wallet-ledger-entry.entity';
 import { WagerTransactionEntity } from './infrastructure/persistence/mikro-orm/entities/wager-transaction.entity';
+import { InboxMessageEntity } from './infrastructure/persistence/mikro-orm/entities/inbox-message.entity';
+import { OutboxMessageEntity } from './infrastructure/persistence/mikro-orm/entities/outbox-message.entity';
 
 @Module({
   imports: [
@@ -34,6 +36,8 @@ import { WagerTransactionEntity } from './infrastructure/persistence/mikro-orm/e
           WalletEntity,
           WalletLedgerEntryEntity,
           WagerTransactionEntity,
+          InboxMessageEntity,
+          OutboxMessageEntity,
         ],
         metadataProvider: ReflectMetadataProvider,
       }),
