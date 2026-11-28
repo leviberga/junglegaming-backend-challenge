@@ -474,6 +474,18 @@ As transições de domínio para claim, publicação e retry são explícitas. A
 
 Falhas incrementam `attempts`, armazenam `last_error`, liberam o lease e calculam `next_attempt_at` com backoff exponencial iniciado em 1 segundo e limitado pelo máximo informado na operação. O contador satura em `2_147_483_647`, limite do tipo PostgreSQL `integer`, sem interromper os retries; `last_error` é truncado com segurança a 4.096 code points. Não há limite de tentativas nesta etapa. O estado, índice e constraints de lease existentes são suficientes; nenhuma migration é necessária. Esta etapa não inclui SQS, worker, polling ou scheduler.
 
+#### Publisher de eventos — A2.3.2
+
+A aplicação define a porta `IntegrationEventPublisher`, cujo método recebe a mensagem persistida `OutboxMessage`. A infraestrutura registra `SqsIntegrationEventPublisher` no token da porta e envia `message.payload` diretamente como JSON. O adapter não reconstrói o envelope nem altera a mensagem: o corpo mantém `eventId`, `eventType`, `aggregateId`, `correlationId`, `causationId` quando presente, `occurredAt`, `version` e `data`.
+
+O adapter usa AWS SDK for JavaScript v3 (`@aws-sdk/client-sqs`) e configura cada envio com `SQS_EVENTS_QUEUE_URL`, `MessageGroupId = aggregateId` e `MessageDeduplicationId = eventId`. A fila `wager-events.fifo` é a saída da Outbox; `wager-transactions.fifo` é a fila de entrada de solicitações e não é usada por este publisher. O Docker Compose mantém um único LocalStack e provisiona a fila de saída como FIFO por um script de inicialização.
+
+`AWS_REGION` configura a região do SDK; se omitida, o módulo usa `AWS_DEFAULT_REGION` e, na ausência de ambas, deixa o mecanismo padrão do SDK resolver a região. `SQS_ENDPOINT_URL` é opcional e deve ser definido para o endpoint LocalStack; sem ele, o SDK usa o endpoint AWS padrão. Credenciais não são configuradas no código: o SDK usa sua cadeia padrão, incluindo variáveis de ambiente, profile ou role. Os valores `test` do `.env.example` são somente credenciais locais do LocalStack e devem ser omitidos ao usar AWS.
+
+A URL da fila é validada quando `publish()` é chamado, não na inicialização do NestJS. Assim, ausência de configuração não impede a aplicação de iniciar sem um worker; a tentativa de publicação falha com mensagem clara. O adapter só considera sucesso quando `SendMessageCommand` termina com resposta bem-sucedida e propaga erros do SDK. Ele não reivindica a Outbox, não confirma publicação no banco e não incrementa tentativas nem agenda retries; isso cabe ao worker da A2.3.3.
+
+O envio usa FIFO e seus IDs de grupo/deduplicação, mas a janela de deduplicação do broker não é uma garantia permanente de idempotência. A entrega continua sendo at-least-once e o consumidor deverá deduplicar com Inbox persistente. Também não se promete preservar a ordem causal original entre eventos concorrentes publicados por publishers diferentes.
+
 ### SQS e workers
 
 O SQS será utilizado para desacoplar a entrada de operações do processamento assíncrono.
@@ -564,7 +576,7 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 
 ### Estado atual da suíte
 
-A suíte completa possui **205 testes passando e nenhum teste falhando**.
+A suíte completa possui **246 testes passando e nenhum teste falhando**.
 
 ## 9. Estado atual do desenvolvimento
 
@@ -641,9 +653,7 @@ A suíte completa possui **205 testes passando e nenhum teste falhando**.
 
 - API HTTP e mapeamento consistente de erros para respostas.
 - Worker e retries de transações `PENDING_REFERENCE`.
-- Integração transacional de Inbox/Outbox ao processamento.
-- Claim concorrente da Outbox e publisher com recuperação por lease.
-- Integração com SQS.
+- Worker/scheduler da Outbox integrando claim, lease, retry e `IntegrationEventPublisher`.
 - DLQ e política de retentativas de mensagens.
 - Reconciliação e consultas.
 - Observabilidade.

@@ -9,6 +9,7 @@ import { AppService } from './app.service';
 import { HealthModule } from './health/health.module';
 import { OpenWalletModule } from './application/use-cases/wallet/open-wallet/open-wallet.module';
 import { ProcessWagerTransactionModule } from './application/use-cases/wager-transaction/process-wager-transaction/process-wager-transaction.module';
+import { SqsMessagingModule } from './infrastructure/messaging/sqs/sqs-messaging.module';
 
 import { WalletEntity } from './infrastructure/persistence/mikro-orm/entities/wallet.entity';
 import { WalletLedgerEntryEntity } from './infrastructure/persistence/mikro-orm/entities/wallet-ledger-entry.entity';
@@ -46,6 +47,7 @@ import { OutboxMessageEntity } from './infrastructure/persistence/mikro-orm/enti
     HealthModule,
     OpenWalletModule,
     ProcessWagerTransactionModule,
+    SqsMessagingModule,
   ],
   controllers: [AppController],
   providers: [AppService],

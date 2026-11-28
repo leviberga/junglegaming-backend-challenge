@@ -29,10 +29,12 @@ services:
       AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION}
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+      SQS_ENDPOINT_STRATEGY: path
     ports:
       - '${LOCALSTACK_PORT}:4566'
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - ./docker/localstack/init/ready.d/10-create-wager-events-queue.py:/etc/localstack/init/ready.d/10-create-wager-events-queue.py:ro
     healthcheck:
       test:
         - CMD

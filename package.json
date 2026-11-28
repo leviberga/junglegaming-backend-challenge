@@ -19,6 +19,7 @@
     "test:cov": "bun test --coverage"
   },
   "dependencies": {
+    "@aws-sdk/client-sqs": "^3.1179.0",
     "@mikro-orm/core": "^7.2.12",
     "@mikro-orm/decorators": "^7.2.12",
     "@mikro-orm/migrations": "7.2.12",
