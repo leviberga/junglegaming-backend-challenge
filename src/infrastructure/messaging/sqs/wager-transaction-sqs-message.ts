@@ -51,6 +51,11 @@ export function parseWagerTransactionSqsBody(body: string): {
   }
 
   const messageId = requiredString(decoded.messageId, 'messageId');
+  if (Array.from(messageId).length > 255) {
+    throw new MalformedWagerTransactionMessageError(
+      'messageId must not exceed 255 characters',
+    );
+  }
   const type = decoded.type;
   if (type !== 'WagerTransactionRequested') {
     throw new MalformedWagerTransactionMessageError(

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { WagerTransactionKind } from '../../../../src/domain/wager-transaction/wager-transaction-kind';
 
 import {
   MalformedWagerTransactionMessageError,
@@ -21,7 +22,7 @@ describe('WagerTransactionRequested SQS envelope', () => {
       playerId: '0192f28f-5ddd-7d58-bdb2-814ad6a0f4a1',
       roundId: 'round-987',
       gameId: 'fortune-chimp',
-      kind: 'BET',
+      kind: WagerTransactionKind.BET,
       money: { amount: '25.00', currency: 'BRL' },
     });
     expect(parsed.payloadHash).toMatch(/^[a-f0-9]{64}$/);
@@ -31,6 +32,19 @@ describe('WagerTransactionRequested SQS envelope', () => {
     expect(() => parseWagerTransactionSqsBody('{')).toThrow(
       MalformedWagerTransactionMessageError,
     );
+  });
+
+  it('accepts at most 255 PostgreSQL characters in messageId', () => {
+    expect(() =>
+      parseWagerTransactionSqsBody(
+        JSON.stringify({ ...validEnvelope(), messageId: '😀'.repeat(255) }),
+      ),
+    ).not.toThrow();
+    expect(() =>
+      parseWagerTransactionSqsBody(
+        JSON.stringify({ ...validEnvelope(), messageId: '😀'.repeat(256) }),
+      ),
+    ).toThrow(MalformedWagerTransactionMessageError);
   });
 
   it('rejects unsupported types and kinds', () => {

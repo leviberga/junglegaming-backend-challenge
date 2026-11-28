@@ -241,6 +241,8 @@ function describeFailure(error: unknown): string {
   return JSON.stringify(error) ?? 'Unknown child worker failure';
 }
 
-if (import.meta.main) {
-  await main();
-}
+void main().catch((error: unknown) => {
+  console.error(describeFailure(error));
+  commandReader.close();
+  process.exitCode = 1;
+});

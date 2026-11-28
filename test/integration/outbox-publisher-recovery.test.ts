@@ -2,7 +2,12 @@ import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { ConfigService } from '@nestjs/config';
 import { ReflectMetadataProvider } from '@mikro-orm/decorators/legacy';
 import { MikroORM, PostgreSqlDriver } from '@mikro-orm/postgresql';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  DeleteMessageCommand,
+  ReceiveMessageCommand,
+  SendMessageCommand,
+} from '@aws-sdk/client-sqs';
 import type { SQSClient } from '@aws-sdk/client-sqs';
 
 import type { OutboxRepository } from '../../src/application/ports/repositories/outbox.repository';
@@ -18,6 +23,8 @@ import { WalletBalanceChanged } from '../../src/domain/messaging/events/wallet-b
 import { Wallet } from '../../src/domain/wallet/wallet';
 import { OutboxMessageEntity } from '../../src/infrastructure/persistence/mikro-orm/entities/outbox-message.entity';
 import { MikroOrmOutboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-outbox.repository';
+import { MikroOrmInboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-inbox.repository';
+import { snapshotJsonObject } from '../../src/domain/messaging/json-object';
 import { SqsIntegrationEventPublisher } from '../../src/infrastructure/messaging/sqs/sqs-integration-event-publisher';
 import {
   readOptionalSqsIntegrationConfig,
@@ -232,6 +239,147 @@ describe.skipIf(!integrationConfig)(
       });
     });
 
+    it('lets a downstream consumer deduplicate two deliveries of a published event', async () => {
+      await withTemporaryFifoQueue(async (queue) => {
+        const event = createWalletBalanceEvent();
+        const consumerName = `acceptance-downstream-${randomUUID()}`;
+        const table = `acceptance_downstream_${randomUUID().replace(/-/g, '')}`;
+        let tableCreated = false;
+        await withCleanupPreservingError(
+          'Downstream event deduplication fixture',
+          async () => {
+            await orm.em
+              .getConnection()
+              .execute(`CREATE TABLE "${table}" (event_id uuid NOT NULL)`);
+            tableCreated = true;
+            await persistEvents([event]);
+            const repository = new MikroOrmOutboxRepository(
+              orm.em.fork({ clear: true }),
+            );
+            const message = await repository.findByEventId(event.eventId);
+            if (!message)
+              throw new Error('Expected the persisted Outbox event');
+            const publisher = new SqsIntegrationEventPublisher(
+              queue.client,
+              new ConfigService({ SQS_EVENTS_QUEUE_URL: queue.queueUrl }),
+              PUBLISH_TIMEOUT_MS,
+              createNativeTimeoutScheduler(),
+            );
+            await publisher.publish(message);
+
+            const consume = async () => {
+              const response = await queue.client.send(
+                new ReceiveMessageCommand({
+                  QueueUrl: queue.queueUrl,
+                  MaxNumberOfMessages: 1,
+                  WaitTimeSeconds: 5,
+                }),
+              );
+              const message = response.Messages?.[0];
+              if (
+                !message?.Body ||
+                !message.ReceiptHandle ||
+                !message.MessageId
+              ) {
+                throw new Error('Expected a downstream SQS delivery');
+              }
+              const payload = snapshotJsonObject(
+                JSON.parse(message.Body) as unknown,
+              );
+              if (payload.eventId !== event.eventId)
+                throw new Error('Unexpected event');
+              const hash = createHash('sha256')
+                .update(message.Body)
+                .digest('hex');
+              const outcome = await orm.em.fork().transactional(async (em) => {
+                const token = randomUUID();
+                const inbox = new MikroOrmInboxRepository(em);
+                const claim = await inbox.claimProcessing(
+                  consumerName,
+                  event.eventId,
+                  hash,
+                  payload,
+                  token,
+                  30000,
+                );
+                if (claim.kind === 'claimed') {
+                  const tx = em.getTransactionContext();
+                  if (!tx) throw new Error('Expected downstream transaction');
+                  await em
+                    .getConnection()
+                    .execute(
+                      `INSERT INTO "${table}" (event_id) VALUES (?)`,
+                      [event.eventId],
+                      'run',
+                      tx,
+                    );
+                  if (
+                    !(await inbox.markProcessed(
+                      consumerName,
+                      event.eventId,
+                      token,
+                    ))
+                  ) {
+                    throw new Error('Downstream inbox confirmation failed');
+                  }
+                } else if (claim.kind !== 'processed') {
+                  throw new Error(
+                    `Unexpected downstream inbox outcome: ${claim.kind}`,
+                  );
+                }
+                return claim.kind;
+              });
+              await queue.client.send(
+                new DeleteMessageCommand({
+                  QueueUrl: queue.queueUrl,
+                  ReceiptHandle: message.ReceiptHandle,
+                }),
+              );
+              return {
+                body: message.Body,
+                messageId: message.MessageId,
+                outcome,
+              };
+            };
+            const first = await consume();
+            // A distinct broker deduplication ID simulates a duplicate delivered after
+            // the FIFO deduplication window while keeping the application event identical.
+            await queue.client.send(
+              new SendMessageCommand({
+                QueueUrl: queue.queueUrl,
+                MessageBody: first.body,
+                MessageGroupId: event.aggregateId,
+                MessageDeduplicationId: randomUUID(),
+              }),
+            );
+            const second = await consume();
+            expect(first.outcome).toBe('claimed');
+            expect(second.outcome).toBe('processed');
+            expect(second.body).toBe(first.body);
+            expect(second.messageId).not.toBe(first.messageId);
+            const effects = (await orm.em
+              .getConnection()
+              .execute(
+                `SELECT count(*)::int AS count FROM "${table}" WHERE event_id = ?`,
+                [event.eventId],
+              )) as Array<{ count: number }>;
+            expect(effects).toEqual([{ count: 1 }]);
+          },
+          async () => {
+            await orm.em
+              .getConnection()
+              .execute(
+                'DELETE FROM inbox_messages WHERE consumer_name = ? AND message_id = ?',
+                [consumerName, event.eventId],
+              );
+            if (tableCreated)
+              await orm.em.getConnection().execute(`DROP TABLE "${table}"`);
+            await deleteOutboxEvents([event.eventId]);
+          },
+        );
+      });
+    });
+
     it('uses three independent worker processes to claim and publish concurrently', async () => {
       await withTemporaryFifoQueue(async (queue) => {
         const events = [
@@ -253,8 +401,15 @@ describe.skipIf(!integrationConfig)(
             const ready = await Promise.all(
               workers.map((worker) => worker.waitForMessage('ready')),
             );
+            const processIds = workers.map((worker) => {
+              const processId = worker.processId;
+              if (processId === undefined) {
+                throw new Error('Outbox worker process has no PID');
+              }
+              return processId;
+            });
             expect(ready.map((message) => message.processId)).toEqual(
-              workers.map((worker) => worker.processId),
+              processIds,
             );
             expect(
               new Set(ready.map((message) => message.processId)).size,
@@ -305,8 +460,14 @@ describe.skipIf(!integrationConfig)(
             const claimedStates = await findOutboxStates(eventIds);
             expect(claimedStates).toHaveLength(3);
             for (const row of claimedStates) {
+              const expectedToken = tokenByEventId.get(row.event_id);
+              if (expectedToken === undefined) {
+                throw new Error(
+                  `No lease token found for claimed event ${row.event_id}`,
+                );
+              }
               expect(row.published_at).toBeNull();
-              expect(row.lease_token).toBe(tokenByEventId.get(row.event_id));
+              expect(row.lease_token).toBe(expectedToken);
               expect(row.lease_until).not.toBeNull();
             }
 
@@ -389,10 +550,16 @@ describe.skipIf(!integrationConfig)(
             firstWorker.sendCommand('run');
             const firstClaim = await firstWorker.waitForMessage('claimed');
             expect(firstClaim.eventIds).toEqual([event.eventId]);
+            const firstLeaseToken = firstClaim.leaseTokens[0];
+            if (firstLeaseToken === undefined) {
+              throw new Error(
+                `Claim for ${event.eventId} omitted its lease token`,
+              );
+            }
 
             const stateBeforeKill = await findOutboxState(event.eventId);
             expect(stateBeforeKill.published_at).toBeNull();
-            expect(stateBeforeKill.lease_token).toBe(firstClaim.leaseTokens[0]);
+            expect(stateBeforeKill.lease_token).toBe(firstLeaseToken);
             expect(stateBeforeKill.lease_until).not.toBeNull();
 
             const killedExit = await firstWorker.terminate();
@@ -400,7 +567,7 @@ describe.skipIf(!integrationConfig)(
 
             const stateAfterKill = await findOutboxState(event.eventId);
             expect(stateAfterKill.published_at).toBeNull();
-            expect(stateAfterKill.lease_token).toBe(firstClaim.leaseTokens[0]);
+            expect(stateAfterKill.lease_token).toBe(firstLeaseToken);
             expect(stateAfterKill.lease_until).not.toBeNull();
 
             await orm.em.getConnection().execute(

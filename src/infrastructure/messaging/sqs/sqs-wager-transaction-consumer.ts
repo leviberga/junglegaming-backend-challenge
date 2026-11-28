@@ -31,6 +31,7 @@ import {
   MalformedWagerTransactionMessageError,
   parseWagerTransactionSqsBody,
 } from './wager-transaction-sqs-message';
+import { MetricsService } from '../../../observability/metrics.service';
 
 export interface SqsWagerTransactionConsumerOptions {
   enabled: boolean;
@@ -45,11 +46,24 @@ export interface SqsWagerTransactionConsumerOptions {
 }
 
 type MessageAction =
-  | { kind: 'ack' }
+  | {
+      kind: 'ack';
+      result?: {
+        transactionId: string;
+        status: WagerTransactionStatus;
+        idempotentReplay: boolean;
+      };
+    }
   | { kind: 'duplicate' }
   | { kind: 'business'; error: string }
   | { kind: 'transient'; delaySeconds: number; error: string }
   | { kind: 'permanent'; error: string };
+
+class UncertainCommitError extends Error {
+  constructor(cause: unknown) {
+    super('Inbox transaction commit outcome is uncertain', { cause });
+  }
+}
 
 @Injectable()
 export class SqsWagerTransactionConsumer
@@ -70,6 +84,7 @@ export class SqsWagerTransactionConsumer
     @Inject(EntityManager)
     private readonly em: EntityManager | undefined,
     private readonly configService: ConfigService,
+    @Optional() private readonly metrics?: MetricsService,
   ) {}
 
   onModuleInit(): void {
@@ -194,21 +209,24 @@ export class SqsWagerTransactionConsumer
           this.logger.error({ event: 'wager-consumer.missing_receipt_handle' });
           continue;
         }
+        const startedAt = performance.now();
         const processing = this.processMessage(
           options.queueUrl,
           message.ReceiptHandle,
           message.Body,
           options,
           Number(message.Attributes?.ApproximateReceiveCount) || 1,
-        ).then(
-          () => undefined,
-          (error: unknown) => {
-            this.logger.error({
-              event: 'wager-consumer.message_failed',
-              error: error instanceof Error ? error.message : String(error),
-            });
-          },
-        );
+        )
+          .then(
+            () => undefined,
+            (error: unknown) => {
+              this.logger.error({
+                event: 'wager-consumer.message_failed',
+                errorType: error instanceof Error ? error.name : 'unknown',
+              });
+            },
+          )
+          .finally(() => this.metrics?.duration(performance.now() - startedAt));
         active.push(processing);
       }
     } finally {
@@ -228,7 +246,7 @@ export class SqsWagerTransactionConsumer
     } catch (error) {
       this.logger.error({
         event: 'wager-consumer.poll_failed',
-        error: error instanceof Error ? error.message : String(error),
+        errorType: error instanceof Error ? error.name : 'unknown',
       });
     } finally {
       if (!this.stopping) {
@@ -248,6 +266,8 @@ export class SqsWagerTransactionConsumer
     receiveCount: number,
   ): Promise<void> {
     let action: MessageAction;
+    let parsedMessage:
+      ReturnType<typeof parseWagerTransactionSqsBody> | undefined;
 
     if (body === undefined) {
       action = {
@@ -257,30 +277,57 @@ export class SqsWagerTransactionConsumer
     } else {
       try {
         const parsed = parseWagerTransactionSqsBody(body);
+        parsedMessage = parsed;
         try {
           action = await this.processEnvelope(parsed, options, receiveCount);
         } catch (error) {
-          action = classifyError(
-            error,
-            retryDelaySeconds(options, receiveCount),
-          );
-          if (action.kind === 'transient' || action.kind === 'business') {
-            const failure = action;
+          if (error instanceof UncertainCommitError) {
             try {
-              action = await this.persistFailure(parsed, options, failure);
-            } catch (retryError) {
+              action = await this.confirmUncertainCommit(parsed, options);
+            } catch (confirmationError) {
               this.logger.error({
-                event: 'wager-consumer.retry_persistence_failed',
-                error:
-                  retryError instanceof Error
-                    ? retryError.message
-                    : String(retryError),
+                event: 'wager-consumer.commit_confirmation_failed',
+                correlationId: parsed.envelope.messageId,
+                messageId: parsed.envelope.messageId,
+                walletId: parsed.command.walletId,
+                providerId: parsed.command.providerId,
+                errorType:
+                  confirmationError instanceof Error
+                    ? confirmationError.name
+                    : 'unknown',
               });
               action = {
                 kind: 'transient',
                 delaySeconds: retryDelaySeconds(options, receiveCount),
-                error: `Could not persist processing outcome: ${failure.error}`,
+                error: error.message,
               };
+            }
+          } else {
+            this.metrics?.error(error);
+            action = classifyError(
+              error,
+              retryDelaySeconds(options, receiveCount),
+            );
+            if (action.kind === 'transient' || action.kind === 'business') {
+              const failure = action;
+              try {
+                action = await this.persistFailure(parsed, options, failure);
+              } catch (retryError) {
+                this.logger.error({
+                  event: 'wager-consumer.retry_persistence_failed',
+                  correlationId: parsed.envelope.messageId,
+                  messageId: parsed.envelope.messageId,
+                  walletId: parsed.command.walletId,
+                  providerId: parsed.command.providerId,
+                  errorType:
+                    retryError instanceof Error ? retryError.name : 'unknown',
+                });
+                action = {
+                  kind: 'transient',
+                  delaySeconds: retryDelaySeconds(options, receiveCount),
+                  error: `Could not persist processing outcome: ${failure.error}`,
+                };
+              }
             }
           }
         }
@@ -290,6 +337,23 @@ export class SqsWagerTransactionConsumer
             ? { kind: 'permanent', error: error.message }
             : classifyError(error, retryDelaySeconds(options, receiveCount));
       }
+    }
+
+    const logContext = parsedMessage
+      ? {
+          correlationId: parsedMessage.envelope.messageId,
+          messageId: parsedMessage.envelope.messageId,
+          walletId: parsedMessage.command.walletId,
+          providerId: parsedMessage.command.providerId,
+        }
+      : {};
+    if (action.kind === 'ack' && action.result) {
+      this.metrics?.transaction(
+        action.result.status,
+        action.result.idempotentReplay,
+      );
+    } else if (action.kind === 'duplicate') {
+      this.metrics?.duplicate();
     }
 
     if (action.kind === 'ack' || action.kind === 'duplicate') {
@@ -305,6 +369,13 @@ export class SqsWagerTransactionConsumer
           action.kind === 'duplicate'
             ? 'wager-consumer.duplicate_acked'
             : 'wager-consumer.message_acked',
+        ...logContext,
+        ...(action.kind === 'ack' && action.result
+          ? {
+              transactionId: action.result.transactionId,
+              status: action.result.status,
+            }
+          : {}),
       });
       return;
     }
@@ -312,11 +383,16 @@ export class SqsWagerTransactionConsumer
     if (action.kind === 'permanent') {
       this.logger.warn({
         event: 'wager-consumer.permanent_error',
-        error: action.error,
+        ...logContext,
+        reason:
+          action.error === 'Inbox payload conflict'
+            ? 'INBOX_PAYLOAD_CONFLICT'
+            : 'PERMANENT_MESSAGE_ERROR',
       });
       return;
     }
     if (action.kind === 'transient') {
+      this.metrics?.retry();
       await this.sqsClient
         .send(
           new ChangeMessageVisibilityCommand({
@@ -329,17 +405,45 @@ export class SqsWagerTransactionConsumer
         .catch((error) => {
           this.logger.error({
             event: 'wager-consumer.visibility_change_failed',
-            error: error instanceof Error ? error.message : String(error),
+            ...logContext,
+            errorType: error instanceof Error ? error.name : 'unknown',
           });
         });
       this.logger.warn({
         event: 'wager-consumer.transient_retry',
-        error: action.error,
+        ...logContext,
         visibilityTimeoutSeconds: action.delaySeconds,
       });
       return;
     }
     throw new Error('Business rejection was not persisted');
+  }
+
+  private async confirmUncertainCommit(
+    parsed: ReturnType<typeof parseWagerTransactionSqsBody>,
+    options: SqsWagerTransactionConsumerOptions,
+  ): Promise<MessageAction> {
+    if (!this.em) throw new Error('EntityManager is required to confirm Inbox');
+    return this.em.fork({ clear: true }).transactional(async (em) => {
+      const message = await new MikroOrmInboxRepository(
+        em,
+      ).findByConsumerAndMessageId(
+        SqsWagerTransactionConsumer.name,
+        parsed.envelope.messageId,
+      );
+      if (message && message.payloadHash !== parsed.payloadHash) {
+        return { kind: 'permanent', error: 'Inbox payload conflict' };
+      }
+      if (message?.status === 'processed') {
+        await this.validateProcessedDuplicate(em, parsed);
+        return { kind: 'duplicate' };
+      }
+      return {
+        kind: 'transient',
+        delaySeconds: retryDelaySeconds(options, 1),
+        error: 'Inbox transaction commit was not confirmed',
+      };
+    });
   }
 
   private async persistFailure(
@@ -361,7 +465,10 @@ export class SqsWagerTransactionConsumer
           token,
           options.leaseDurationMs,
         );
-        if (claim.kind === 'processed') return { kind: 'duplicate' };
+        if (claim.kind === 'processed') {
+          await this.validateProcessedDuplicate(transactionalEm, parsed);
+          return { kind: 'duplicate' };
+        }
         if (claim.kind === 'conflict')
           return { kind: 'permanent', error: 'Inbox payload conflict' };
         if (claim.kind === 'deferred')
@@ -389,7 +496,10 @@ export class SqsWagerTransactionConsumer
             throw new Error('Inbox processing confirmation was stale');
           this.logger.warn({
             event: 'wager-consumer.business_rejection',
-            error: action.error,
+            correlationId: parsed.envelope.messageId,
+            messageId: parsed.envelope.messageId,
+            walletId: parsed.command.walletId,
+            providerId: parsed.command.providerId,
           });
           return { kind: 'ack' };
         }
@@ -418,85 +528,195 @@ export class SqsWagerTransactionConsumer
       );
     }
     const fork = this.em.fork({ clear: true });
-    return fork.transactional(
-      async (transactionalEm) => {
-        const inboxRepository = new MikroOrmInboxRepository(transactionalEm);
-        const leaseToken = randomUUID();
-        const claim = await inboxRepository.claimProcessing(
-          SqsWagerTransactionConsumer.name,
-          parsed.envelope.messageId,
-          parsed.payloadHash,
-          parsed.payload,
-          leaseToken,
-          options.leaseDurationMs,
-        );
+    let operationFinished = false;
+    try {
+      return await fork.transactional(
+        async (transactionalEm) => {
+          const action = await (async (): Promise<MessageAction> => {
+            const inboxRepository = new MikroOrmInboxRepository(
+              transactionalEm,
+            );
+            const leaseToken = randomUUID();
+            const claim = await inboxRepository.claimProcessing(
+              SqsWagerTransactionConsumer.name,
+              parsed.envelope.messageId,
+              parsed.payloadHash,
+              parsed.payload,
+              leaseToken,
+              options.leaseDurationMs,
+            );
 
-        if (claim.kind === 'conflict') {
-          return {
-            kind: 'permanent',
-            error: 'Inbox payload conflict',
-          } satisfies MessageAction;
-        }
-        if (claim.kind === 'processed') {
-          return { kind: 'duplicate' } satisfies MessageAction;
-        }
-        if (claim.kind === 'processing') {
-          return {
-            kind: 'transient',
-            delaySeconds: Math.max(
-              1,
-              Math.ceil(options.leaseDurationMs / 1000),
-            ),
-            error: 'Inbox message is already being processed',
-          } satisfies MessageAction;
-        }
-        if (claim.kind === 'deferred') {
-          return {
-            kind: 'transient',
-            delaySeconds: claim.delaySeconds,
-            error: 'Inbox retry is not yet due',
-          } satisfies MessageAction;
-        }
+            if (claim.kind === 'conflict') {
+              return {
+                kind: 'permanent',
+                error: 'Inbox payload conflict',
+              } satisfies MessageAction;
+            }
+            if (claim.kind === 'processed') {
+              try {
+                await this.validateProcessedDuplicate(transactionalEm, parsed);
+              } catch (error) {
+                return {
+                  kind: 'transient',
+                  delaySeconds: retryDelaySeconds(options, receiveCount),
+                  error: `Pending duplicate validation failed: ${error instanceof Error ? error.message : String(error)}`,
+                };
+              }
+              return { kind: 'duplicate' } satisfies MessageAction;
+            }
+            if (claim.kind === 'processing') {
+              return {
+                kind: 'transient',
+                delaySeconds: Math.max(
+                  1,
+                  Math.ceil(options.leaseDurationMs / 1000),
+                ),
+                error: 'Inbox message is already being processed',
+              } satisfies MessageAction;
+            }
+            if (claim.kind === 'deferred') {
+              return {
+                kind: 'transient',
+                delaySeconds: claim.delaySeconds,
+                error: 'Inbox retry is not yet due',
+              } satisfies MessageAction;
+            }
 
-        const result = await this.executeUseCase(
-          transactionalEm,
-          parsed.command,
-          parsed.envelope.messageId,
-        );
+            const result = await this.executeUseCase(
+              transactionalEm,
+              parsed.command,
+              parsed.envelope.messageId,
+            );
 
-        if (
-          result.status === WagerTransactionStatus.PROCESSED ||
-          result.status === WagerTransactionStatus.REJECTED
-        ) {
-          const marked = await inboxRepository.markProcessed(
-            SqsWagerTransactionConsumer.name,
-            parsed.envelope.messageId,
-            leaseToken,
-          );
-          if (!marked) {
-            throw new Error('Inbox processing confirmation was stale');
-          }
-          return { kind: 'ack' } satisfies MessageAction;
-        }
+            let status = result.status;
+            if (
+              status === WagerTransactionStatus.PENDING_REFERENCE &&
+              result.idempotentReplay
+            ) {
+              try {
+                status = await this.validatePendingReplay(
+                  transactionalEm,
+                  result.transactionId,
+                );
+              } catch (error) {
+                throw new Error(
+                  `Pending replay validation failed: ${error instanceof Error ? error.message : String(error)}`,
+                  { cause: error },
+                );
+              }
+            }
+            if (
+              status === WagerTransactionStatus.PROCESSED ||
+              status === WagerTransactionStatus.REJECTED ||
+              status === WagerTransactionStatus.PENDING_REFERENCE
+            ) {
+              const marked = await inboxRepository.markProcessed(
+                SqsWagerTransactionConsumer.name,
+                parsed.envelope.messageId,
+                leaseToken,
+              );
+              if (!marked) {
+                throw new Error('Inbox processing confirmation was stale');
+              }
+              return {
+                kind: 'ack',
+                result: {
+                  transactionId: result.transactionId,
+                  status,
+                  idempotentReplay: result.idempotentReplay,
+                },
+              } satisfies MessageAction;
+            }
 
-        const delaySeconds = retryDelaySeconds(options, receiveCount);
-        const scheduled = await inboxRepository.scheduleRetry(
-          SqsWagerTransactionConsumer.name,
-          parsed.envelope.messageId,
-          leaseToken,
-          delaySeconds,
-          `Transaction is waiting for processing or a reference: ${result.status}`,
-        );
-        if (!scheduled) throw new Error('Inbox retry scheduling was stale');
+            const delaySeconds = retryDelaySeconds(options, receiveCount);
+            const scheduled = await inboxRepository.scheduleRetry(
+              SqsWagerTransactionConsumer.name,
+              parsed.envelope.messageId,
+              leaseToken,
+              delaySeconds,
+              `Transaction is waiting for processing or a reference: ${status}`,
+            );
+            if (!scheduled) throw new Error('Inbox retry scheduling was stale');
 
-        return {
-          kind: 'transient',
-          delaySeconds,
-          error: `Transaction status ${result.status}`,
-        } satisfies MessageAction;
-      },
-      { clear: true },
+            return {
+              kind: 'transient',
+              delaySeconds,
+              error: `Transaction status ${status}`,
+            } satisfies MessageAction;
+          })();
+          operationFinished = true;
+          return action;
+        },
+        { clear: true },
+      );
+    } catch (error) {
+      if (operationFinished) throw new UncertainCommitError(error);
+      throw error;
+    }
+  }
+
+  private async validateProcessedDuplicate(
+    em: EntityManager,
+    parsed: ReturnType<typeof parseWagerTransactionSqsBody>,
+  ): Promise<void> {
+    const wager = await new MikroOrmWagerTransactionRepository(
+      em,
+    ).findByProviderIdAndExternalTransactionId(
+      parsed.command.providerId,
+      parsed.command.externalTransactionId,
     );
+    if (wager?.status === WagerTransactionStatus.PENDING_REFERENCE) {
+      await this.validatePendingReplay(em, wager.id);
+    }
+  }
+
+  private async validatePendingReplay(
+    em: EntityManager,
+    transactionId: string,
+  ): Promise<WagerTransactionStatus> {
+    const transactions = new MikroOrmWagerTransactionRepository(em);
+    const walletId = await transactions.findWalletIdById(transactionId);
+    if (
+      !walletId ||
+      !(await new MikroOrmWalletRepository(em).findByIdForUpdate(walletId))
+    ) {
+      throw new Error(`Pending replay wallet missing for ${transactionId}`);
+    }
+    const wager = await transactions.findByIdForUpdate(transactionId);
+    if (!wager || wager.walletId !== walletId) {
+      throw new Error(
+        `Pending replay transaction changed or disappeared: ${transactionId}`,
+      );
+    }
+    if (wager.status !== WagerTransactionStatus.PENDING_REFERENCE) {
+      return wager.status;
+    }
+    const tx = em.getTransactionContext();
+    if (!tx)
+      throw new Error('Pending replay validation requires a transaction');
+    const jobs = (await em
+      .getConnection()
+      .execute(
+        'SELECT transaction_id FROM wager_pending_reference_jobs WHERE transaction_id = ? FOR UPDATE',
+        [transactionId],
+        'all',
+        tx,
+      )) as Array<{ transaction_id: string }>;
+    const context =
+      await transactions.findPendingReferenceContext(transactionId);
+    if (!jobs.length || !context) {
+      throw new Error(
+        `Pending replay job or context missing for ${transactionId}`,
+      );
+    }
+    if (
+      !(await transactions.hasConsistentPendingReferenceEvent(wager, context))
+    ) {
+      throw new Error(
+        `Pending replay event or context inconsistent for ${transactionId}`,
+      );
+    }
+    return wager.status;
   }
 
   private async executeUseCase(

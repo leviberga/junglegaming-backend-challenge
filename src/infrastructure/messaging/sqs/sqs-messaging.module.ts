@@ -51,6 +51,7 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
     SqsWagerTransactionConsumer,
   ],
   exports: [
+    SQSClient,
     INTEGRATION_EVENT_PUBLISHER,
     SQS_PUBLISH_TIMEOUT_MS,
     TIMEOUT_SCHEDULER,

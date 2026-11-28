@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
 
 import type { OutboxWorkerRunResult } from '../../../src/application/workers/outbox/outbox-publisher-worker';
 
@@ -54,9 +54,7 @@ export class OutboxWorkerProcess {
   private exitResult?: ChildExit;
 
   constructor(queueUrl: string, batchSize = 1) {
-    const scriptPath = fileURLToPath(
-      new URL('../fixtures/outbox-worker-child.ts', import.meta.url),
-    );
+    const scriptPath = resolve(__dirname, '../fixtures/outbox-worker-child.ts');
     this.child = spawn(process.execPath, ['run', scriptPath], {
       env: {
         ...process.env,

@@ -1,10 +1,14 @@
-import { ConsoleLogger, Inject, Injectable } from '@nestjs/common';
+import { ConsoleLogger, Inject, Injectable, Optional } from '@nestjs/common';
 
 import { INTEGRATION_EVENT_PUBLISHER } from '../../ports/messaging/integration-event-publisher';
 import type { IntegrationEventPublisher } from '../../ports/messaging/integration-event-publisher';
 import { OUTBOX_REPOSITORY } from '../../ports/repositories/repository.tokens';
 import type { OutboxRepository } from '../../ports/repositories/outbox.repository';
 import type { OutboxMessage } from '../../../domain/messaging/outbox-message';
+import type {
+  JsonObject,
+  JsonValue,
+} from '../../../domain/messaging/json-object';
 import {
   OUTBOX_WORKER_CLOCK,
   OUTBOX_WORKER_OPTIONS,
@@ -13,6 +17,7 @@ import type {
   OutboxWorkerClock,
   OutboxWorkerOptions,
 } from './outbox-worker.options';
+import { MetricsService } from '../../../observability/metrics.service';
 
 export interface OutboxWorkerRunResult {
   claimed: number;
@@ -49,6 +54,7 @@ export class OutboxPublisherWorker {
     private readonly options: OutboxWorkerOptions,
     @Inject(OUTBOX_WORKER_CLOCK)
     private readonly clock: OutboxWorkerClock,
+    @Optional() private readonly metrics?: MetricsService,
   ) {}
 
   runOnce(): Promise<OutboxWorkerRunResult> {
@@ -111,10 +117,11 @@ export class OutboxPublisherWorker {
           this.options.leaseDurationMs,
         );
       } catch (error) {
+        this.metrics?.error(error);
         claimFailed = true;
         this.writeLog('error', {
           event: 'outbox.claim.failed',
-          error: describeError(error),
+          errorType: error instanceof Error ? error.name : 'unknown',
         });
         throw error;
       }
@@ -178,7 +185,7 @@ export class OutboxPublisherWorker {
       this.writeLog('warn', {
         event: 'outbox.publish.failed',
         ...messageContext(message),
-        error: errorDescription,
+        errorType: error instanceof Error ? error.name : 'unknown',
       });
 
       try {
@@ -191,6 +198,7 @@ export class OutboxPublisherWorker {
         );
 
         if (scheduled) {
+          this.metrics?.retry();
           result.retryScheduled += 1;
           this.writeLog('debug', {
             event: 'outbox.retry.scheduled',
@@ -204,11 +212,12 @@ export class OutboxPublisherWorker {
           });
         }
       } catch (retryError) {
+        this.metrics?.error(retryError);
         result.retryErrors += 1;
         this.writeLog('error', {
           event: 'outbox.retry.failed',
           ...messageContext(message),
-          error: describeError(retryError),
+          errorType: retryError instanceof Error ? retryError.name : 'unknown',
         });
       }
 
@@ -240,11 +249,12 @@ export class OutboxPublisherWorker {
         });
       }
     } catch (error) {
+      this.metrics?.error(error);
       result.confirmationErrors += 1;
       this.writeLog('error', {
         event: 'outbox.confirmation.failed',
         ...messageContext(message),
-        error: describeError(error),
+        errorType: error instanceof Error ? error.name : 'unknown',
       });
     }
   }
@@ -278,11 +288,29 @@ export class OutboxPublisherWorker {
 }
 
 function messageContext(message: OutboxMessage): Record<string, string> {
+  const data = message.payload.data;
+  const identifiers: Record<string, string> = {};
+  if (isJsonObject(data)) {
+    for (const key of ['walletId', 'providerId', 'transactionId'] as const) {
+      if (key in data && typeof data[key] === 'string')
+        identifiers[key] = data[key];
+    }
+  }
   return {
     eventId: message.eventId,
     eventType: message.eventType,
     aggregateId: message.aggregateId,
+    ...(message.correlationId ? { correlationId: message.correlationId } : {}),
+    ...(message.causationId ? { messageId: message.causationId } : {}),
+    ...(message.aggregateType === 'WagerTransaction'
+      ? { transactionId: message.aggregateId }
+      : {}),
+    ...identifiers,
   };
+}
+
+function isJsonObject(value: JsonValue | undefined): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 function describeError(error: unknown): string {

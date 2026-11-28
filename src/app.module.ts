@@ -11,6 +11,9 @@ import { OpenWalletModule } from './application/use-cases/wallet/open-wallet/ope
 import { ProcessWagerTransactionModule } from './application/use-cases/wager-transaction/process-wager-transaction/process-wager-transaction.module';
 import { OutboxWorkerModule } from './infrastructure/messaging/outbox/outbox-worker.module';
 import { SqsMessagingModule } from './infrastructure/messaging/sqs/sqs-messaging.module';
+import { PendingReferenceWorkerModule } from './infrastructure/persistence/mikro-orm/pending-reference-worker.module';
+import { HttpApiModule } from './presentation/http/http-api.module';
+import { MetricsModule } from './observability/metrics.module';
 
 import { WalletEntity } from './infrastructure/persistence/mikro-orm/entities/wallet.entity';
 import { WalletLedgerEntryEntity } from './infrastructure/persistence/mikro-orm/entities/wallet-ledger-entry.entity';
@@ -45,11 +48,14 @@ import { OutboxMessageEntity } from './infrastructure/persistence/mikro-orm/enti
       }),
     }),
 
+    MetricsModule,
     HealthModule,
     OpenWalletModule,
     ProcessWagerTransactionModule,
     OutboxWorkerModule,
     SqsMessagingModule,
+    PendingReferenceWorkerModule,
+    HttpApiModule,
   ],
   controllers: [AppController],
   providers: [AppService],

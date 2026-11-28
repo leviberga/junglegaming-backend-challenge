@@ -29,14 +29,24 @@ dlq_arn = sqs.get_queue_attributes(
     AttributeNames=["QueueArn"],
 )["Attributes"]["QueueArn"]
 
-sqs.create_queue(
-    QueueName="wager-transactions.fifo",
+max_receive_count = int(os.environ.get("SQS_CONSUMER_MAX_RECEIVE_COUNT", "5"))
+if max_receive_count < 1:
+    raise ValueError("SQS_CONSUMER_MAX_RECEIVE_COUNT must be positive")
+
+try:
+    transaction_queue_url = sqs.get_queue_url(QueueName="wager-transactions.fifo")["QueueUrl"]
+except sqs.exceptions.QueueDoesNotExist:
+    transaction_queue_url = sqs.create_queue(
+        QueueName="wager-transactions.fifo",
+        Attributes={"FifoQueue": "true", "ContentBasedDeduplication": "false"},
+    )["QueueUrl"]
+
+sqs.set_queue_attributes(
+    QueueUrl=transaction_queue_url,
     Attributes={
-        "FifoQueue": "true",
-        "ContentBasedDeduplication": "false",
         "RedrivePolicy": __import__("json").dumps({
             "deadLetterTargetArn": dlq_arn,
-            "maxReceiveCount": int(os.environ.get("SQS_CONSUMER_MAX_RECEIVE_COUNT", "5")),
-        }),
+            "maxReceiveCount": max_receive_count,
+        })
     },
 )

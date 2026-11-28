@@ -42,6 +42,7 @@ import type { WagerTransactionRepository } from '../../../ports/repositories/wag
 
 import type { ProcessWagerTransactionInput } from './process-wager-transaction.input';
 import type { ProcessWagerTransactionResult } from './process-wager-transaction.result';
+import type { ResumePendingReferenceResult } from './resume-pending-reference.result';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const SUPPORTED_KINDS = new Set(Object.values(WagerTransactionKind));
@@ -89,23 +90,29 @@ export class ProcessWagerTransactionUseCase {
       referenceExternalTransactionId: input.referenceExternalTransactionId,
       createdAt: receivedAt,
     });
-    let outboxPersistenceAttempted = false;
+    let postFinancialPersistenceAttempted = false;
     const persistEvent: PersistEvent = async (event, aggregateType) => {
-      outboxPersistenceAttempted = true;
+      postFinancialPersistenceAttempted = true;
       await persistIntegrationEvent(
         this.outboxRepository,
         event,
         aggregateType,
       );
     };
+    const persistContext = async () => {
+      postFinancialPersistenceAttempted = true;
+      await this.transactionRepository.savePendingReferenceContext(
+        transaction.id,
+        eventContext,
+      );
+      await this.transactionRepository.createPendingReferenceJob(
+        transaction.id,
+      );
+    };
 
     try {
       return await this.transactionManager.runInTransaction(async () => {
-        const existing = await this.findExistingTransaction(transaction);
-
-        if (existing) {
-          return this.toReplayResult(existing);
-        }
+        await this.findExistingTransaction(transaction);
 
         const wallet = await this.walletRepository.findByIdForUpdate(
           transaction.walletId,
@@ -119,34 +126,146 @@ export class ProcessWagerTransactionUseCase {
           await this.findExistingTransaction(transaction);
 
         if (existingAfterLock) {
-          return this.toReplayResult(existingAfterLock);
+          return this.reserveReplay(transaction, existingAfterLock);
         }
 
-        return this.processNewTransaction(
+        return this.processTransaction(
           transaction,
           wallet,
           eventContext,
           persistEvent,
+          persistContext,
         );
       });
     } catch (error) {
       if (
-        !(error instanceof UniqueConstraintViolationException) ||
-        outboxPersistenceAttempted
+        !this.isWagerIdentityConflict(error) ||
+        postFinancialPersistenceAttempted
       ) {
         throw error;
       }
 
       return this.transactionManager.runInTransaction(async () => {
+        const wallet = await this.walletRepository.findByIdForUpdate(
+          transaction.walletId,
+        );
+        if (!wallet) throw new WalletNotFoundError(transaction.walletId);
         const existing = await this.findExistingTransaction(transaction);
 
         if (!existing) {
           throw error;
         }
 
-        return this.toReplayResult(existing);
+        return this.reserveReplay(transaction, existing);
       });
     }
+  }
+
+  async resumePendingReference(
+    transactionId: string,
+  ): Promise<ResumePendingReferenceResult> {
+    if (
+      typeof transactionId !== 'string' ||
+      !UUID_PATTERN.test(transactionId)
+    ) {
+      throw new DomainError(
+        'Transaction ID must be a valid UUID',
+        'INVALID_TRANSACTION_ID',
+      );
+    }
+
+    return this.transactionManager.runInTransactionOrJoin(async () => {
+      const walletId =
+        await this.transactionRepository.findWalletIdById(transactionId);
+      if (!walletId) {
+        throw new DomainError(
+          `Wager transaction ${transactionId} was not found`,
+          'WAGER_TRANSACTION_NOT_FOUND',
+        );
+      }
+      const wallet = await this.walletRepository.findByIdForUpdate(walletId);
+      if (!wallet) throw new WalletNotFoundError(walletId);
+      const transaction =
+        await this.transactionRepository.findByIdForUpdate(transactionId);
+      if (!transaction || transaction.walletId !== walletId) {
+        throw new DomainError(
+          `Wager transaction ${transactionId} changed or disappeared`,
+          'INVALID_TRANSACTION_STATE',
+        );
+      }
+      if (transaction.isTerminal()) {
+        await this.transactionRepository.removePendingReferenceJob(
+          transactionId,
+        );
+        return {
+          kind: 'already_terminal',
+          transaction: this.toReplayResult(transaction),
+        };
+      }
+      if (
+        transaction.status !== WagerTransactionStatus.PENDING_REFERENCE ||
+        !transaction.hasReferenceToResolve()
+      ) {
+        throw new DomainError(
+          `Wager transaction ${transactionId} is not pending a reference`,
+          'INVALID_TRANSACTION_STATE',
+        );
+      }
+      const expired =
+        await this.transactionRepository.isPendingReferenceJobExpired(
+          transactionId,
+        );
+      const context =
+        await this.transactionRepository.findPendingReferenceContext(
+          transactionId,
+        );
+      if (!context) {
+        throw new DomainError(
+          `Pending reference context for ${transactionId} was not found`,
+          'MISSING_PENDING_REFERENCE_CONTEXT',
+        );
+      }
+      const persistEvent: PersistEvent = (event, aggregateType) =>
+        persistIntegrationEvent(this.outboxRepository, event, aggregateType);
+      if (
+        !(await this.transactionRepository.hasConsistentPendingReferenceEvent(
+          transaction,
+          context,
+        ))
+      ) {
+        throw new DomainError(
+          `Pending reference event or context inconsistent for ${transactionId}`,
+          'INCONSISTENT_PENDING_REFERENCE_HISTORY',
+        );
+      }
+      const result = await this.processTransaction(
+        transaction,
+        wallet,
+        context,
+        persistEvent,
+        undefined,
+        expired,
+      );
+      if (result.status === WagerTransactionStatus.PENDING_REFERENCE) {
+        return { kind: 'still_missing', transaction: result };
+      }
+      if (result.status === WagerTransactionStatus.PROCESSED) {
+        await this.transactionRepository.removePendingReferenceJob(
+          transactionId,
+        );
+        return { kind: 'processed', transaction: result };
+      }
+      if (result.status === WagerTransactionStatus.REJECTED) {
+        await this.transactionRepository.removePendingReferenceJob(
+          transactionId,
+        );
+        return { kind: 'rejected', transaction: result };
+      }
+      throw new DomainError(
+        `Unexpected resumed status ${result.status}`,
+        'INVALID_TRANSACTION_STATE',
+      );
+    });
   }
 
   private validateInput(input: ProcessWagerTransactionInput): Money {
@@ -267,7 +386,7 @@ export class ProcessWagerTransactionUseCase {
     }
 
     if (!existing.matchesPayload(transaction.payloadHash)) {
-      if (existing.idempotencyKey === transaction.idempotencyKey) {
+      if (byIdempotencyKey) {
         throw new IdempotencyConflictError();
       }
 
@@ -277,11 +396,45 @@ export class ProcessWagerTransactionUseCase {
     return existing;
   }
 
-  private async processNewTransaction(
+  private isWagerIdentityConflict(error: unknown): boolean {
+    return (
+      error instanceof UniqueConstraintViolationException &&
+      'constraint' in error &&
+      typeof error.constraint === 'string' &&
+      [
+        'pk_wager_idempotency_keys',
+        'uq_wager_provider_external_transaction',
+        'uq_wager_provider_idempotency_key',
+      ].includes(error.constraint)
+    );
+  }
+
+  private async reserveReplay(
+    requested: WagerTransaction,
+    existing: WagerTransaction,
+  ): Promise<ProcessWagerTransactionResult> {
+    const locked = await this.transactionRepository.findByIdForUpdate(
+      existing.id,
+    );
+    if (!locked || locked.walletId !== requested.walletId) {
+      throw new Error('Replay transaction changed or disappeared');
+    }
+    const reserved = await this.transactionRepository.reserveIdempotencyKey(
+      requested.providerId,
+      requested.idempotencyKey,
+      locked.id,
+    );
+    if (!reserved) throw new IdempotencyConflictError();
+    return this.toReplayResult(locked);
+  }
+
+  private async processTransaction(
     transaction: WagerTransaction,
     wallet: Wallet,
     context: EventContext,
     persistEvent: PersistEvent,
+    persistContext?: () => Promise<void>,
+    expireIfMissing = false,
   ): Promise<ProcessWagerTransactionResult> {
     if (wallet.playerId !== transaction.playerId) {
       return this.reject(
@@ -306,10 +459,26 @@ export class ProcessWagerTransactionUseCase {
     const referenceResult = await this.resolveReference(transaction, wallet);
 
     if (referenceResult.kind === 'pending') {
+      if (transaction.status === WagerTransactionStatus.PENDING_REFERENCE) {
+        if (expireIfMissing) {
+          return this.reject(
+            transaction,
+            wallet,
+            WagerTransactionFailureCode.REFERENCE_NOT_FOUND_TIMEOUT,
+            context,
+            persistEvent,
+          );
+        }
+        return this.toResult(transaction, false);
+      }
+      if (!persistContext) {
+        throw new Error('Pending reference context persistence is required');
+      }
       transaction.setResultBalanceSnapshot(wallet.balance);
       transaction.markPendingReference();
       await this.transactionRepository.save(transaction);
       await this.transactionManager.flush();
+      await persistContext();
       await persistEvent(
         WagerTransactionPendingReference.from(transaction, context, new Date()),
         'WagerTransaction',
@@ -336,8 +505,7 @@ export class ProcessWagerTransactionUseCase {
     const direction = transaction.ledgerDirectionFor(reference);
 
     if (direction === undefined) {
-      transaction.setResultBalanceSnapshot(wallet.balance);
-      transaction.markProcessed(processedAt);
+      this.completeTransaction(transaction, wallet, processedAt, reference?.id);
       await this.transactionRepository.save(transaction);
       await this.transactionManager.flush();
       await persistEvent(
@@ -404,8 +572,7 @@ export class ProcessWagerTransactionUseCase {
       throw error;
     }
 
-    transaction.setResultBalanceSnapshot(wallet.balance);
-    transaction.markProcessed(processedAt, reference?.id);
+    this.completeTransaction(transaction, wallet, processedAt, reference?.id);
 
     await this.walletRepository.save(wallet);
     await this.transactionRepository.save(transaction);
@@ -422,6 +589,26 @@ export class ProcessWagerTransactionUseCase {
     );
 
     return this.toResult(transaction, false);
+  }
+
+  private completeTransaction(
+    transaction: WagerTransaction,
+    wallet: Wallet,
+    processedAt: Date,
+    referenceId?: string,
+  ): void {
+    if (transaction.status === WagerTransactionStatus.PENDING_REFERENCE) {
+      if (!referenceId)
+        throw new Error('Resumed transaction requires a reference');
+      transaction.completePendingReference(
+        wallet.balance,
+        processedAt,
+        referenceId,
+      );
+    } else {
+      transaction.setResultBalanceSnapshot(wallet.balance);
+      transaction.markProcessed(processedAt, referenceId);
+    }
   }
 
   private async resolveReference(
@@ -450,32 +637,7 @@ export class ProcessWagerTransactionUseCase {
       );
 
     if (!reference) {
-      const referencesInWallet =
-        await this.transactionRepository.findByWalletIdAndExternalTransactionId(
-          wallet.id,
-          referenceExternalId,
-        );
-      const referenceFromAnotherProvider = referencesInWallet.some(
-        (candidate) =>
-          candidate.providerId !== transaction.providerId &&
-          candidate.playerId === transaction.playerId &&
-          candidate.roundId === transaction.roundId &&
-          candidate.money.currency === transaction.money.currency,
-      );
-
-      if (referenceFromAnotherProvider) {
-        return {
-          kind: 'rejected',
-          failureCode: WagerTransactionFailureCode.REFERENCE_CONTEXT_MISMATCH,
-        };
-      }
-
-      return transaction.requiresReference()
-        ? { kind: 'pending' }
-        : {
-            kind: 'rejected',
-            failureCode: WagerTransactionFailureCode.INVALID_REFERENCE,
-          };
+      return { kind: 'pending' };
     }
 
     if (
@@ -557,8 +719,12 @@ export class ProcessWagerTransactionUseCase {
     context: EventContext,
     persistEvent: PersistEvent,
   ): Promise<ProcessWagerTransactionResult> {
-    transaction.setResultBalanceSnapshot(wallet.balance);
-    transaction.reject(failureCode);
+    if (transaction.status === WagerTransactionStatus.PENDING_REFERENCE) {
+      transaction.rejectPendingReference(wallet.balance, failureCode);
+    } else {
+      transaction.setResultBalanceSnapshot(wallet.balance);
+      transaction.reject(failureCode);
+    }
     await this.transactionRepository.save(transaction);
     await this.transactionManager.flush();
     await persistEvent(

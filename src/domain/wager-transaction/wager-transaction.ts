@@ -57,6 +57,15 @@ export class WagerTransaction {
       );
     }
 
+    if (
+      props.referenceExternalTransactionId !== undefined &&
+      !props.referenceExternalTransactionId.trim()
+    ) {
+      throw new InvalidWagerTransactionError(
+        'External reference transaction ID cannot be empty',
+      );
+    }
+
     return new WagerTransaction({
       ...props,
       status: WagerTransactionStatus.PENDING,
@@ -230,18 +239,20 @@ export class WagerTransaction {
     return WagerTransaction.requiresReferenceFor(this.props.kind);
   }
 
+  hasReferenceToResolve(): boolean {
+    return (
+      WagerTransaction.canReferenceFor(this.props.kind) &&
+      !!this.props.referenceExternalTransactionId?.trim()
+    );
+  }
+
   matchesPayload(payloadHash: string): boolean {
     return this.props.payloadHash === payloadHash;
   }
 
   setResultBalanceSnapshot(balance: Money): void {
-    this.ensurePending();
-
-    if (!balance || balance.isNegative()) {
-      throw new InvalidWagerTransactionError(
-        'Result balance must not be negative',
-      );
-    }
+    this.ensureNewPending();
+    this.validateBalance(balance);
 
     if (this.props.resultBalance) {
       throw new InvalidWagerTransactionError(
@@ -253,11 +264,11 @@ export class WagerTransaction {
   }
 
   markPendingReference(): void {
-    this.ensurePending();
+    this.ensureNewPending();
 
-    if (!this.requiresReference()) {
+    if (!this.hasReferenceToResolve()) {
       throw new InvalidWagerTransactionError(
-        'This transaction does not require a reference',
+        'This transaction has no external reference to resolve',
       );
     }
 
@@ -265,9 +276,42 @@ export class WagerTransaction {
   }
 
   markProcessed(at: Date, referenceTransactionId?: string): void {
-    this.ensurePending();
+    this.ensureNewPending();
+    this.validateProcessing(at, referenceTransactionId);
+    this.props.status = WagerTransactionStatus.PROCESSED;
+    this.props.referenceTransactionId = referenceTransactionId;
+    this.props.processedAt = new Date(at);
+  }
 
-    if (this.requiresReference() && !referenceTransactionId?.trim()) {
+  completePendingReference(
+    balance: Money,
+    processedAt: Date,
+    referenceTransactionId: string,
+  ): void {
+    this.ensurePendingReference();
+    this.validateBalance(balance);
+    this.validateProcessing(processedAt, referenceTransactionId);
+    const at = new Date(processedAt);
+    this.props.resultBalance = balance;
+    this.props.status = WagerTransactionStatus.PROCESSED;
+    this.props.referenceTransactionId = referenceTransactionId;
+    this.props.processedAt = at;
+  }
+
+  rejectPendingReference(balance: Money, failureCode: string): void {
+    this.ensurePendingReference();
+    this.validateBalance(balance);
+    this.validateFailureCode(failureCode);
+    this.props.resultBalance = balance;
+    this.props.status = WagerTransactionStatus.REJECTED;
+    this.props.failureCode = failureCode;
+  }
+
+  private validateProcessing(at: Date, referenceTransactionId?: string): void {
+    if (
+      (this.requiresReference() || this.hasReferenceToResolve()) &&
+      !referenceTransactionId?.trim()
+    ) {
       throw new InvalidWagerTransactionError(
         'A reference transaction ID is required',
       );
@@ -292,14 +336,10 @@ export class WagerTransaction {
     }
 
     this.validateDate(at);
-
-    this.props.status = WagerTransactionStatus.PROCESSED;
-    this.props.referenceTransactionId = referenceTransactionId;
-    this.props.processedAt = new Date(at);
   }
 
   reject(code: string): void {
-    this.ensurePending();
+    this.ensureNewPending();
     this.validateFailureCode(code);
 
     this.props.status = WagerTransactionStatus.REJECTED;
@@ -307,20 +347,38 @@ export class WagerTransaction {
   }
 
   fail(code: string): void {
-    this.ensurePending();
+    this.ensureNewPending();
     this.validateFailureCode(code);
 
     this.props.status = WagerTransactionStatus.FAILED;
     this.props.failureCode = code;
   }
 
-  private ensurePending(): void {
-    if (
-      this.props.status !== WagerTransactionStatus.PENDING &&
-      this.props.status !== WagerTransactionStatus.PENDING_REFERENCE
-    ) {
+  private ensureNewPending(): void {
+    if (this.props.status !== WagerTransactionStatus.PENDING) {
       throw new InvalidTransactionStateError(
         `Cannot change transaction from status ${this.props.status}`,
+      );
+    }
+  }
+
+  private ensurePendingReference(): void {
+    if (this.props.status !== WagerTransactionStatus.PENDING_REFERENCE) {
+      throw new InvalidTransactionStateError(
+        `Cannot resume transaction from status ${this.props.status}`,
+      );
+    }
+    if (!this.props.resultBalance) {
+      throw new InvalidWagerTransactionError(
+        'Pending reference requires an existing result balance snapshot',
+      );
+    }
+  }
+
+  private validateBalance(balance: Money): void {
+    if (!balance || balance.isNegative()) {
+      throw new InvalidWagerTransactionError(
+        'Result balance must not be negative',
       );
     }
   }

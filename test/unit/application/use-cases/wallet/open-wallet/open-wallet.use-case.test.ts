@@ -51,6 +51,9 @@ function createHarness(options: HarnessOptions = {}) {
   };
 
   const transactionManager: TransactionManager = {
+    async runInTransactionOrJoin<T>(operation: () => Promise<T>): Promise<T> {
+      return this.runInTransaction(operation);
+    },
     async runInTransaction<T>(operation: () => Promise<T>): Promise<T> {
       transactionCount += 1;
       const writes: Writes = {
@@ -82,6 +85,9 @@ function createHarness(options: HarnessOptions = {}) {
     async findById() {
       return null;
     },
+    async findByIdForUpdate() {
+      return null;
+    },
     async findByPlayerIdAndCurrency(playerId, currency) {
       if (!pendingWrites) {
         throw new Error('Wallet lookup must run inside a transaction');
@@ -103,17 +109,41 @@ function createHarness(options: HarnessOptions = {}) {
   };
 
   const transactionRepository: WagerTransactionRepository = {
+    async createPendingReferenceJob() {
+      throw new Error('Unexpected pending job creation');
+    },
+    async removePendingReferenceJob() {
+      throw new Error('Unexpected pending job removal');
+    },
+    async isPendingReferenceJobExpired() {
+      throw new Error('Unexpected pending job lookup');
+    },
+    async hasConsistentPendingReferenceEvent() {
+      throw new Error('Unexpected pending event validation');
+    },
     async findById() {
+      return null;
+    },
+    async findWalletIdById() {
+      return null;
+    },
+    async findByIdForUpdate() {
+      return null;
+    },
+    async savePendingReferenceContext() {
+      throw new Error('Unexpected pending context save');
+    },
+    async findPendingReferenceContext() {
       return null;
     },
     async findByProviderIdAndExternalTransactionId() {
       return null;
     },
-    async findByWalletIdAndExternalTransactionId() {
-      return [];
-    },
     async findByProviderIdAndIdempotencyKey() {
       return null;
+    },
+    async reserveIdempotencyKey() {
+      throw new Error('Unexpected idempotency reservation');
     },
     async hasProcessedReversal() {
       return false;

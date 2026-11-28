@@ -5,9 +5,11 @@ import {
   SQSClient,
 } from '@aws-sdk/client-sqs';
 import { ConfigService } from '@nestjs/config';
+import { ConsoleLogger } from '@nestjs/common';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { SqsWagerTransactionConsumer } from '../../../../../src/infrastructure/messaging/sqs/sqs-wager-transaction-consumer';
+import { MetricsService } from '../../../../../src/observability/metrics.service';
 
 const body = JSON.stringify({
   messageId: 'message',
@@ -29,6 +31,7 @@ const body = JSON.stringify({
 function createConsumer(
   client: SQSClient,
   shutdownTimeoutMs = 5_000,
+  metrics?: MetricsService,
 ): SqsWagerTransactionConsumer {
   return new SqsWagerTransactionConsumer(
     client,
@@ -41,6 +44,7 @@ function createConsumer(
       SQS_CONSUMER_RETRY_BASE_MS: '1000',
       SQS_CONSUMER_RETRY_MAX_MS: '4000',
     }),
+    metrics,
   );
 }
 
@@ -128,6 +132,7 @@ describe('SQS wager consumer polling', () => {
 
   it('backs off exponentially by receive count', async () => {
     const client = new SQSClient({ region: 'us-east-1' });
+    const logs = spyOn(ConsoleLogger.prototype, 'warn');
     let count = 0;
     const delays: number[] = [];
     const send = spyOn(client, 'send').mockImplementation(async (command) => {
@@ -157,15 +162,29 @@ describe('SQS wager consumer polling', () => {
       throw new Error('Unexpected SQS command');
     });
     try {
-      const consumer = createConsumer(client);
+      const metrics = new MetricsService();
+      const consumer = createConsumer(client, 5_000, metrics);
       for (let i = 0; i < 4; i++) await consumer.runOnce();
       expect(delays).toEqual([1, 2, 4, 4]);
+      expect(metrics.snapshot().retries).toBe(4);
+      expect(metrics.snapshot().processingLatency.count).toBe(4);
+      expect(logs).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'wager-consumer.transient_retry',
+          correlationId: 'message',
+          messageId: 'message',
+          walletId: 'wallet',
+          providerId: 'provider',
+        }),
+      );
+      expect(JSON.stringify(logs.mock.calls)).not.toContain('1.00');
       expect(
         send.mock.calls.filter(
           ([command]) => command instanceof ChangeMessageVisibilityCommand,
         ),
       ).toHaveLength(4);
     } finally {
+      logs.mockRestore();
       client.destroy();
     }
   });
@@ -271,7 +290,7 @@ describe('SQS wager consumer polling', () => {
       await shutdown;
       expect(errors).toHaveBeenCalledWith({
         event: 'wager-consumer.poll_failed',
-        error: 'SQS connection failed',
+        errorType: 'Error',
       });
     } finally {
       client.destroy();

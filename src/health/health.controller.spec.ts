@@ -16,6 +16,7 @@ describe('HealthController', () => {
           useValue: {
             live: mock(),
             database: mock(),
+            ready: mock(),
           },
         },
       ],

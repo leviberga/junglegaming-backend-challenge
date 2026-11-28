@@ -30,5 +30,6 @@ export default defineConfig({
     path: './dist/infrastructure/persistence/mikro-orm/migrations',
     pathTs: './src/infrastructure/persistence/mikro-orm/migrations',
     glob: '!(*.d).{js,ts}',
+    snapshotOnMigrate: false,
   },
 });

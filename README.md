@@ -21,27 +21,36 @@
   <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
   [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
 
-## Description
+## Execução local
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+Requisitos: Bun, Docker Compose e portas PostgreSQL, LocalStack e HTTP disponíveis.
+
+1. Copie `.env.example` para `.env` e ajuste as portas e credenciais locais.
+2. Execute `bun install` e `docker compose up -d --wait`.
+3. Execute `bun run start`. O comando aplica as migrations ao banco `DB_NAME` **antes** de iniciar a aplicação; se a migration falhar, a aplicação não inicia. Também é possível aplicar apenas as migrations com `bun run migration:up`.
+4. Verifique `GET http://localhost:3000/health/live`, `GET http://localhost:3000/health/ready` e `GET http://localhost:3000/metrics`.
+
+`bun run start:dev`, `start:debug` e `start:prod` também aplicam migrations antes de iniciar. Para `start:prod`, execute `bun run build` primeiro. Os comandos de migration usam o CLI e a configuração MikroORM instalados com as dependências de desenvolvimento; não remova essas dependências antes de executar a migration. Em ambientes com múltiplas instâncias, execute as migrations de forma coordenada antes de liberar as instâncias.
+
+As variáveis completas estão em `.env.example`:
+
+- `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`: conexão e papel efetivo do PostgreSQL. O papel que executa as migrations precisa de privilégios para alterar o schema e aplicar as revogações do ledger. `POSTGRES_*` configura o container local; use credenciais apropriadas fora de desenvolvimento.
+- `AWS_REGION` ou `AWS_DEFAULT_REGION`, `SQS_ENDPOINT_URL` e credenciais AWS configuram o cliente SQS. As credenciais de exemplo são apenas para LocalStack.
+- `SQS_TRANSACTIONS_QUEUE_URL`, `SQS_TRANSACTIONS_DLQ_URL` e `SQS_EVENTS_QUEUE_URL` identificam as filas de entrada, DLQ e eventos.
+- `SQS_CONSUMER_ENABLED`, `OUTBOX_WORKER_ENABLED` e `PENDING_REFERENCE_WORKER_ENABLED` estão como `true` no exemplo. Seus demais parâmetros de polling, lease, retry e shutdown estão documentados no próprio arquivo.
+- `INTEGRATION_DB_NAME` identifica um banco **separado** cujo nome termina em `_test`; somente os testes de integração o criam e migram. Ele não substitui `DB_NAME`.
+- `PORT` é opcional e tem padrão `3000`.
+
+O Compose fornece PostgreSQL e LocalStack; a aplicação é iniciada no host. O script do LocalStack provisiona as filas. Caso uma fila ou o PostgreSQL não esteja acessível, readiness retorna `503`, mas liveness continua independente.
+
+`GET /metrics` retorna JSON: contadores locais ao processo de transições por status, duplicatas, retries, conflitos de lock, divergências e duração acumulada/quantidade de processamentos; `outboxLagSeconds` é a idade da mensagem não publicada mais antiga, consultada no PostgreSQL; `dlqMessages` é a soma aproximada de mensagens visíveis, invisíveis e atrasadas retornadas pelo SQS. Contadores reiniciam com o processo e não são agregados entre instâncias; os gauges refletem os serviços compartilhados. Se não for possível consultar os gauges, o endpoint retorna `503` em vez de um valor fictício.
+
+Logs dos fluxos financeiros são JSON e incluem os identificadores de correlação disponíveis, sem registrar o payload financeiro completo. O header opcional `X-Correlation-Id` é propagado aos eventos HTTP; se ausente ou inválido, é gerado um novo.
 
 ## Project setup
 
 ```bash
 $ bun install
-```
-
-## Compile and run the project
-
-```bash
-# development
-$ bun run start
-
-# watch mode
-$ bun run start:dev
-
-# production mode
-$ bun run start:prod
 ```
 
 ## Run tests
@@ -50,8 +59,8 @@ $ bun run start:prod
 # unit tests
 $ bun run test
 
-# e2e tests
-$ bun run test:e2e
+# PostgreSQL + LocalStack integration (requires .env and running containers)
+$ bun run test:integration
 
 # test coverage
 $ bun run test:cov

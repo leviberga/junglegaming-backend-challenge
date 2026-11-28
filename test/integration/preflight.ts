@@ -162,6 +162,22 @@ async function verifyWagerTransactionQueues(
     ) {
       throw new Error('wager-transactions.fifo has an invalid RedrivePolicy');
     }
+    const configuredMax = process.env.SQS_CONSUMER_MAX_RECEIVE_COUNT;
+    if (configuredMax !== undefined) {
+      if (
+        !/^[1-9]\d*$/.test(configuredMax) ||
+        !Number.isSafeInteger(Number(configuredMax))
+      ) {
+        throw new Error(
+          'SQS_CONSUMER_MAX_RECEIVE_COUNT must be a positive integer',
+        );
+      }
+      if (policy.maxReceiveCount !== Number(configuredMax)) {
+        throw new Error(
+          'LocalStack RedrivePolicy does not match SQS_CONSUMER_MAX_RECEIVE_COUNT',
+        );
+      }
+    }
   } finally {
     client.destroy();
   }

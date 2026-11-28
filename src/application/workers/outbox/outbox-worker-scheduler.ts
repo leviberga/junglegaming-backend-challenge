@@ -67,7 +67,7 @@ export class OutboxWorkerScheduler
       (error: unknown) => {
         this.logger.error({
           event: 'outbox.scheduler.shutdown_failed',
-          error: error instanceof Error ? error.message : String(error),
+          errorType: error instanceof Error ? error.name : 'unknown',
         });
         return 'failed' as const;
       },
@@ -123,7 +123,7 @@ export class OutboxWorkerScheduler
       (error: unknown) => {
         this.logger.error({
           event: 'outbox.scheduler.cycle_failed',
-          error: error instanceof Error ? error.message : String(error),
+          errorType: error instanceof Error ? error.name : 'unknown',
         });
         this.finishCycle(cycle);
       },

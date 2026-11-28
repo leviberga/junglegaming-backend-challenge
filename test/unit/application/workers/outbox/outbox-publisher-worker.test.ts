@@ -11,6 +11,7 @@ import type {
 import type { JsonObject } from '../../../../../src/domain/messaging/json-object';
 import { OutboxMessage } from '../../../../../src/domain/messaging/outbox-message';
 import { SqsPublishTimeoutError } from '../../../../../src/infrastructure/messaging/sqs/sqs-integration-event-publisher';
+import { MetricsService } from '../../../../../src/observability/metrics.service';
 
 const NOW = new Date('2026-11-27T18:00:00.000Z');
 const DEFAULT_OPTIONS: OutboxWorkerOptions = {
@@ -126,14 +127,21 @@ describe('OutboxPublisherWorker', () => {
         return true;
       },
     });
-    const worker = createWorker(repository, {
-      async publish(message) {
-        calls.push(`publish:${message.id}`);
-        if (message.id === failed.id) {
-          throw new SqsPublishTimeoutError(DEFAULT_OPTIONS.publishTimeoutMs);
-        }
+    const metrics = new MetricsService();
+    const worker = createWorker(
+      repository,
+      {
+        async publish(message) {
+          calls.push(`publish:${message.id}`);
+          if (message.id === failed.id) {
+            throw new SqsPublishTimeoutError(DEFAULT_OPTIONS.publishTimeoutMs);
+          }
+        },
       },
-    });
+      DEFAULT_OPTIONS,
+      { now: () => new Date(NOW) },
+      metrics,
+    );
 
     const result = await worker.runOnce();
 
@@ -145,6 +153,7 @@ describe('OutboxPublisherWorker', () => {
     ]);
     expect(result.publicationFailures).toBe(1);
     expect(result.retryScheduled).toBe(1);
+    expect(metrics.snapshot().retries).toBe(1);
     expect(result.published).toBe(1);
     expect(result.confirmed).toBe(1);
   });
@@ -212,6 +221,10 @@ describe('OutboxPublisherWorker', () => {
 
   it('records stale lease results without trying another update path', async () => {
     const message = createClaimedMessage();
+    const leaseToken = message.leaseToken;
+    if (leaseToken === undefined) {
+      throw new Error('Claimed message has no lease token');
+    }
     let saveCalls = 0;
     const repository = createRepository({
       async claimDue() {
@@ -219,7 +232,7 @@ describe('OutboxPublisherWorker', () => {
       },
       async markPublished(id, token) {
         expect(id).toBe(message.id);
-        expect(token).toBe(message.leaseToken);
+        expect(token).toBe(leaseToken);
         return false;
       },
       async save() {
@@ -385,8 +398,15 @@ function createWorker(
   publisher: IntegrationEventPublisher,
   options: OutboxWorkerOptions = DEFAULT_OPTIONS,
   clock: OutboxWorkerClock = { now: () => new Date(NOW) },
+  metrics?: MetricsService,
 ): OutboxPublisherWorker {
-  return new OutboxPublisherWorker(repository, publisher, options, clock);
+  return new OutboxPublisherWorker(
+    repository,
+    publisher,
+    options,
+    clock,
+    metrics,
+  );
 }
 
 function createRepository(

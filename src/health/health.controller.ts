@@ -14,4 +14,9 @@ export class HealthController {
   database() {
     return this.healthService.database();
   }
+
+  @Get('ready')
+  ready() {
+    return this.healthService.ready();
+  }
 }

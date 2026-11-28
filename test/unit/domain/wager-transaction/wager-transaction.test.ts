@@ -75,6 +75,7 @@ describe('WagerTransaction', () => {
 
     it('should reject a blank external reference', () => {
       expect(() => createTransaction(Kind.REFUND, '   ')).toThrow();
+      expect(() => createTransaction(Kind.WIN, '   ')).toThrow();
     });
 
     it('should reject references for BET', () => {
@@ -206,17 +207,133 @@ describe('WagerTransaction', () => {
       expect(transaction.status).toBe(Status.PENDING_REFERENCE);
     });
 
+    it('allows only a referenced WIN to await and complete its reference', () => {
+      const withoutReference = createTransaction(Kind.WIN);
+      expect(withoutReference.requiresReference()).toBe(false);
+      expect(() => withoutReference.markPendingReference()).toThrow();
+      withoutReference.markProcessed(new Date('2026-01-01T10:01:00Z'));
+      expect(withoutReference.status).toBe(Status.PROCESSED);
+
+      const win = createTransaction(Kind.WIN, 'external-bet');
+      expect(win.requiresReference()).toBe(false);
+      expect(() =>
+        win.markProcessed(new Date('2026-01-01T10:01:00Z')),
+      ).toThrow();
+      win.setResultBalanceSnapshot(Money.zero('BRL'));
+      win.markPendingReference();
+      expect(() =>
+        win.completePendingReference(
+          Money.zero('BRL'),
+          new Date('2026-01-01T10:01:00Z'),
+          ' ',
+        ),
+      ).toThrow();
+      win.completePendingReference(
+        Money.from({ amount: '5.00', currency: 'BRL' }),
+        new Date('2026-01-01T10:01:00Z'),
+        'internal-bet',
+      );
+      expect(win.referenceTransactionId).toBe('internal-bet');
+      expect(win.status).toBe(Status.PROCESSED);
+    });
+
     it('should process a referenced transaction', () => {
       const transaction = createTransaction(Kind.REFUND, 'external-bet');
 
+      transaction.setResultBalanceSnapshot(Money.zero('BRL'));
       transaction.markPendingReference();
-      transaction.markProcessed(
+      transaction.completePendingReference(
+        Money.zero('BRL'),
         new Date('2026-01-01T10:01:00.000Z'),
         'internal-bet-id',
       );
 
       expect(transaction.status).toBe(Status.PROCESSED);
       expect(transaction.referenceTransactionId).toBe('internal-bet-id');
+    });
+
+    it('validates a pending completion before changing its snapshot or status', () => {
+      const transaction = createTransaction(Kind.REFUND, 'external-bet');
+      const original = Money.from({ amount: '100.00', currency: 'BRL' });
+      const terminal = Money.from({ amount: '75.00', currency: 'BRL' });
+      transaction.setResultBalanceSnapshot(original);
+      transaction.markPendingReference();
+
+      expect(() =>
+        transaction.completePendingReference(
+          terminal,
+          new Date('2025-01-01'),
+          'bet',
+        ),
+      ).toThrow();
+      expect(() =>
+        transaction.completePendingReference(
+          terminal,
+          new Date('2026-01-01T10:01:00Z'),
+          ' ',
+        ),
+      ).toThrow();
+      expect(() => transaction.rejectPendingReference(terminal, ' ')).toThrow();
+      const negative = Money.zero('BRL').subtract(
+        Money.from({ amount: '1.00', currency: 'BRL' }),
+      );
+      expect(() =>
+        transaction.completePendingReference(
+          negative,
+          new Date('2026-01-01T10:01:00Z'),
+          'bet',
+        ),
+      ).toThrow();
+      expect(() =>
+        transaction.rejectPendingReference(negative, 'INVALID'),
+      ).toThrow();
+      expect(() => transaction.setResultBalanceSnapshot(terminal)).toThrow();
+      expect(() => transaction.markProcessed(new Date(), 'bet')).toThrow();
+      expect(() => transaction.reject('INVALID')).toThrow();
+      expect(transaction.status).toBe(Status.PENDING_REFERENCE);
+      expect(transaction.resultBalance?.toJSON()).toEqual(original.toJSON());
+      expect(transaction.processedAt).toBeUndefined();
+      expect(transaction.failureCode).toBeUndefined();
+
+      transaction.completePendingReference(
+        terminal,
+        new Date('2026-01-01T10:01:00Z'),
+        'bet',
+      );
+      expect(transaction.resultBalance?.toJSON()).toEqual(terminal.toJSON());
+      expect(() =>
+        transaction.rejectPendingReference(original, 'INVALID'),
+      ).toThrow();
+      expect(() =>
+        transaction.completePendingReference(original, new Date(), 'bet'),
+      ).toThrow();
+      expect(transaction.status).toBe(Status.PROCESSED);
+      expect(transaction.resultBalance?.toJSON()).toEqual(terminal.toJSON());
+    });
+
+    it('requires an earlier snapshot and atomically records a terminal rejection', () => {
+      const missing = createTransaction(Kind.REFUND, 'external-bet');
+      missing.markPendingReference();
+      expect(() =>
+        missing.rejectPendingReference(Money.zero('BRL'), 'INVALID'),
+      ).toThrow();
+      expect(missing.status).toBe(Status.PENDING_REFERENCE);
+      expect(missing.resultBalance).toBeUndefined();
+
+      const transaction = createTransaction(Kind.ROLLBACK, 'external-win');
+      transaction.setResultBalanceSnapshot(
+        Money.from({ amount: '100.00', currency: 'BRL' }),
+      );
+      transaction.markPendingReference();
+      const balance = Money.from({ amount: '75.00', currency: 'BRL' });
+      transaction.rejectPendingReference(balance, 'INVALID_REFERENCE');
+      expect(transaction.status).toBe(Status.REJECTED);
+      expect(transaction.failureCode).toBe('INVALID_REFERENCE');
+      expect(transaction.resultBalance?.toJSON()).toEqual(balance.toJSON());
+      expect(() =>
+        transaction.rejectPendingReference(Money.zero('BRL'), 'INVALID'),
+      ).toThrow();
+      expect(transaction.resultBalance?.toJSON()).toEqual(balance.toJSON());
     });
 
     it('should reject a transaction', () => {

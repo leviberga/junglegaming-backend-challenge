@@ -45,10 +45,10 @@ const eventEnvelopeWithCausation = {
 describe('SqsIntegrationEventPublisher', () => {
   it('sends the persisted envelope and FIFO identifiers to the configured queue', async () => {
     const client = new SQSClient({ region: 'us-east-1' });
-    const send = spyOn(client, 'send').mockResolvedValue({
+    const send = spyOn(client, 'send').mockImplementation(async () => ({
       $metadata: { httpStatusCode: 200 },
       MessageId: 'sqs-message-id',
-    });
+    }));
     const message = createOutboxMessage(eventEnvelopeWithCausation);
     const publisher = createPublisher(client, queueUrl);
     const originalPayload = JSON.stringify(message.payload);
@@ -78,10 +78,10 @@ describe('SqsIntegrationEventPublisher', () => {
 
   it('preserves an absent optional causationId without adding envelope fields', async () => {
     const client = new SQSClient({ region: 'us-east-1' });
-    const send = spyOn(client, 'send').mockResolvedValue({
+    const send = spyOn(client, 'send').mockImplementation(async () => ({
       $metadata: { httpStatusCode: 200 },
       MessageId: 'sqs-message-id',
-    });
+    }));
     const message = createOutboxMessage(eventEnvelope);
 
     await createPublisher(client, queueUrl).publish(message);
@@ -102,7 +102,9 @@ describe('SqsIntegrationEventPublisher', () => {
   it('propagates SDK failures and leaves the Outbox message unchanged', async () => {
     const client = new SQSClient({ region: 'us-east-1' });
     const sdkError = new Error('SQS is unavailable');
-    const send = spyOn(client, 'send').mockRejectedValue(sdkError);
+    const send = spyOn(client, 'send').mockImplementation(async () => {
+      throw sdkError;
+    });
     const message = createOutboxMessage(eventEnvelope);
     const originalPayload = JSON.stringify(message.payload);
     const originalNextAttemptAt = message.nextAttemptAt;
@@ -192,9 +194,12 @@ describe('SqsIntegrationEventPublisher', () => {
   it('rejects at the deadline even if client.send does not settle immediately', async () => {
     const client = new SQSClient({ region: 'us-east-1' });
     const timeoutScheduler = new ManualTimeoutScheduler();
-    let requestSignal: AbortSignal | undefined;
+    let requestSignal: Pick<AbortSignal, 'aborted'> | undefined;
     const send = spyOn(client, 'send').mockImplementation(
       (_command, options) => {
+        if (typeof options === 'function') {
+          throw new Error('Expected SDK request options, not a callback');
+        }
         requestSignal = options?.abortSignal;
         return new Promise(() => {});
       },
@@ -271,7 +276,9 @@ describe('SqsIntegrationEventPublisher', () => {
     const client = testingModule.get(SQSClient);
 
     expect(await client.config.region()).toBe('sa-east-1');
-    expect(await client.config.endpoint()).toMatchObject({
+    const endpoint = client.config.endpoint;
+    if (!endpoint) throw new Error('Expected the configured SQS endpoint');
+    expect(await endpoint()).toMatchObject({
       protocol: 'http:',
       hostname: 'localstack',
       port: 4566,

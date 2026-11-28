@@ -348,7 +348,15 @@ O método `isBalanced()` permite verificar a integridade do registro recuperado,
 
 Registros inconsistentes podem ser reconstruídos para posterior identificação, sem que a recuperação seja confundida com uma validação de integridade.
 
-A imutabilidade definitiva dos registros será reforçada posteriormente na camada de persistência.
+#### Proteção no PostgreSQL
+
+O ledger é append-only para operações SQL comuns: triggers rejeitam `UPDATE`, `DELETE` e `TRUNCATE`, inclusive quando executados pelo usuário atualmente configurado em `DB_USER`; `INSERT` permanece permitido. A migration também revoga esses privilégios de `PUBLIC` e do papel indicado por `DB_USER`. Privilégios herdados de outros papéis precisam ser revisados pelo administrador; a trigger continua sendo a proteção contra DML concedido por outras vias.
+
+No Compose atual, `DB_USER` e `POSTGRES_USER` identificam `wagering`, proprietário das tabelas e superusuário. Portanto, a revogação não elimina seus privilégios efetivos: a proteção contra comandos comuns foi testada sob esse próprio papel, mas ele pode desabilitar as triggers ou alterar o schema. Os testes também exercitam um papel temporário não proprietário e não superusuário, primeiro sem privilégios de alteração e depois com `UPDATE`/`DELETE` concedidos para verificar a trigger independentemente das permissões. Para produção, deve-se separar os papéis administrativo e de runtime, garantir que o runtime não seja proprietário nem superusuário e não herde privilégios de alteração; a configuração atual não automatiza essa separação.
+
+As seis colunas monetárias persistidas (`wallets.balance`, `wager_transactions.amount`, `wager_transactions.result_balance_amount` e os três valores de `wallet_ledger_entries`) têm checks explícitos contra `NaN`, `Infinity` e `-Infinity`. A precisão `numeric(19,2)`, nulidade e constraints anteriores permanecem inalteradas; nessa precisão, o PostgreSQL também rejeita infinitos por overflow antes de avaliar o check. Antes de instalar as constraints, a migration bloqueia escritas nas tabelas e falha explicitamente se encontrar dados não finitos, sem alterá-los. A migration deve receber em `DB_USER` o papel efetivo da aplicação e ser executada com autoridade suficiente para alterar as tabelas e revogar seus privilégios.
+
+Manutenção excepcional deve ser executada por administrador privilegiado, com autorização, auditoria, backup e procedimento de restauração da proteção. O rollback da migration remove apenas suas triggers, função e checks; ele **não restaura grants anteriores**, pois não há como reconstruí-los com segurança: o administrador deve revisar e conceder explicitamente os privilégios necessários. Um proprietário ou superusuário pode remover ou desabilitar essas proteções; elas não tornam o ledger inviolável contra administradores. Nos testes de integração, a limpeza de fixtures desabilita temporariamente apenas a trigger de linhas dentro de uma transação no banco de teste dedicado e volta a habilitá-la antes do commit; um rollback também desfaz a desativação.
 
 ## 6. Erros de domínio
 
@@ -403,6 +411,28 @@ Saldo inicial zero gera somente a carteira. Saldo inicial positivo também gera 
 
 A unicidade de `(playerId, currency)` também é garantida pelo índice único `uq_wallets_player_currency`, protegendo contra criações concorrentes em instâncias diferentes. O `OpenWalletModule` conecta o caso de uso aos repositórios e ao transaction manager e é importado pelo `AppModule`.
 
+### API HTTP e reconciliação
+
+- `POST /wallets` cria a carteira e retorna `201` com `id`, `playerId`, `balance` e `version`. Duplicidade por jogador e moeda retorna `409`, inclusive em disputas concorrentes.
+- `GET /wallets/:walletId` retorna os mesmos campos; `GET /wallets/:walletId/ledger?cursor=...&limit=50` retorna `{ items, nextCursor }`. O limite padrão é 50 e o permitido é de 1 a 100. As entradas são ordenadas por `created_at` e `id` ascendentes; o cursor opaco preserva os microssegundos do PostgreSQL, inclui a carteira e não é um mecanismo de autorização. `nextCursor` é `null` na última página.
+- `POST /wagering/transactions` exige exatamente um header `Idempotency-Key` não vazio, de até 255 caracteres. O header é a fonte da chave mesmo que o corpo contenha `idempotencyKey`. O endpoint usa o mesmo caso de uso do consumer SQS e retorna `transactionId`, `status`, `balance`, `idempotentReplay` e, quando aplicável, `failureCode`: `200` para processamento/replay concluído, `202` para pendência e `422` para rejeição de negócio. Conflitos de idempotência ou identidade externa retornam `409`.
+- `GET /wagering/transactions/:transactionId` e `GET /providers/:providerId/wagering/transactions/:externalTransactionId` retornam a transação e seu snapshot; a segunda consulta usa ambos os identificadores e retorna `404` quando não há correspondência no provider.
+- `POST /wallets/:walletId/reconciliation` retorna `200` com `walletId`, `storedBalance`, `calculatedBalance`, `difference`, `consistent` e `checkedEntries`. A diferença é saldo armazenado menos saldo reconstruído.
+
+Na entrada HTTP, os valores monetários devem ser strings decimais não negativas com exatamente duas casas; as moedas aceitas são os códigos ISO-4217 suportados por `Intl.supportedValuesOf('currency')` no runtime. O domínio continua usando `Money` e as regras existentes.
+
+IDs, limites, cursores e contratos inválidos retornam `400`; recursos ausentes retornam `404`; erros de conexão, deadlock ou timeout de lock reconhecidos retornam `503`. Outros erros inesperados retornam `500` genérico. Respostas de erro usam `{ code, message }` sem stack ou detalhes internos do banco; códigos de domínio existentes são preservados.
+
+A reconciliação bloqueia a linha da wallet durante a leitura da carteira e do ledger na mesma transação, evitando comparar snapshots de operações concorrentes diferentes. Ela soma créditos e débitos com decimal exato, não altera registros e registra o evento JSON `wallet.reconciliation.divergence` e incrementa o contador de divergências quando há diferença.
+
+### Execução, health e métricas
+
+Os comandos `start`, `start:dev`, `start:debug` e `start:prod` executam `migration:up` antes de iniciar o servidor. A migration usa `DB_NAME` e `DB_USER` da aplicação, não o banco `INTEGRATION_DB_NAME`. A configuração de exemplo habilita o consumer SQS, o publisher Outbox e o worker de referências pendentes. Variáveis e instruções estão no README; migrations em múltiplas instâncias devem ser coordenadas.
+
+`GET /health/live` verifica apenas o processo. `GET /health/ready` consulta PostgreSQL e os atributos da fila de entrada SQS, com timeout; retorna `503` se uma das dependências não estiver acessível. Não verifica saúde de workers ou backlog, que não devem tornar a API indisponível por falhas transitórias.
+
+`GET /metrics` expõe JSON com contadores locais por processo de transições de status, duplicatas, retries, conflitos de lock/serialização, divergências e latência acumulada/quantidade. Replays não incrementam o contador de transição; uma pendência posteriormente resolvida conta ambas as transições. Esses contadores não são persistentes nem agregados entre instâncias e podem perder eventos em falhas entre commit e instrumentação. O lag da Outbox consulta a idade da mensagem não publicada mais antiga; a profundidade da DLQ é uma estimativa SQS de mensagens visíveis, invisíveis e atrasadas. A leitura dos gauges falha com `503` quando seus serviços não estão disponíveis.
+
 ### Processamento síncrono e idempotência — A1
 
 O caso de uso processa apostas de forma síncrona e sem dependência de HTTP ou mensageria. Valida a entrada, proíbe `OPENING` externo, cria o agregado e calcula um SHA-256 sobre JSON com chaves em ordem fixa. O hash inclui todos os campos de negócio e valores `Money` normalizados, mas exclui a chave de idempotência.
@@ -413,20 +443,52 @@ Dentro de uma única transação PostgreSQL, o caso de uso consulta duplicidades
 
 Uma chave reutilizada com payload diferente gera `IDEMPOTENCY_CONFLICT`; um `externalTransactionId` com payload diferente gera `EXTERNAL_TRANSACTION_CONFLICT`. Se uma constraint única vencer uma corrida, a transação perdedora é revertida antes de iniciar uma nova transação de leitura. Nunca se consulta dentro de uma transação PostgreSQL que já foi abortada. Replays devolvem o status e o snapshot do saldo persistidos originalmente, não o saldo atual da wallet.
 
+`wager_idempotency_keys` reserva, por `(provider_id, idempotency_key)`, tanto a chave original quanto chaves alternativas aceitas como replay. Uma FK composta impede associar uma chave ao provider errado. A coluna original e sua constraint permanecem por compatibilidade, mas um trigger insere sua chave na tabela unificada na mesma transação de toda nova `wager_transactions`, inclusive `OPENING`; outra trigger impede trocar o provider ou a chave original. O replay bloqueia wallet e transação, confere o hash e reserva a chave na mesma transação; uma colisão é revalidada depois da arbitragem pela unique do PostgreSQL. O replay não cria ledger, contexto, job ou evento. Na integração SQS, a reserva confirma junto à Inbox e o ACK só ocorre após o commit externo.
+
+A migration faz backfill exclusivamente das chaves originais existentes, detecta duplicatas explicitamente e não inventa aliases históricos. A reversão é recusada se houver aliases adicionais, para não perder reservas aceitas. A Inbox pode conter evidências históricas, mas `processed` isoladamente não comprova o vínculo financeiro; aliases anteriores não reconstruídos continuam uma limitação. Para implantação, parar ou atualizar todos os consumidores antigos antes de aceitar replays com aliases: embora o trigger proteja novas chaves originais até em escritores antigos, versões antigas não reservam chaves alternativas em replays. Chaves são retidas enquanto a transação existir; remoção administrativa das reservas exige controle de privilégios e não é realizada pela aplicação.
+
 O fluxo aplica estas regras:
 
 - `BET` debita e é rejeitada com `INSUFFICIENT_FUNDS` quando não há saldo.
-- `WIN` credita e pode referenciar uma `BET` processada.
+- `WIN` credita e pode referenciar uma `BET` processada. Sem referência, é processada normalmente; com referência informada ainda ausente, fica pendente sem crédito ou ledger.
 - `LOSS` é registrado como processado sem ledger, alteração de saldo ou incremento da versão.
 - `REFUND` credita uma `BET` processada; `ROLLBACK` inverte `BET`, `WIN` ou `REFUND`. Ambos exigem valor igual ao da referência. Uma `BET` aceita no máximo uma reversão direta processada entre `REFUND` e `ROLLBACK`; um `ROLLBACK` que referencia o próprio `REFUND` continua permitido. O lock pessimista da wallet serializa as operações e um índice único parcial no PostgreSQL reforça a exclusividade.
-- Referências são resolvidas por provider e ID externo. Ausência de referência obrigatória persiste `PENDING_REFERENCE`; uma referência encontrada, mas inválida, é registrada como `REJECTED`.
+- Referências são resolvidas exclusivamente por `(providerId, externalTransactionId)`: um ID igual de outro provider não prova incompatibilidade. Ausência de referência informada persiste `PENDING_REFERENCE`; uma referência encontrada, mas inválida, é registrada como `REJECTED`.
 - Divergência de jogador/moeda da wallet, referência inválida, overflow e insuficiência em `ROLLBACK` são rejeições auditáveis com códigos estáveis.
 
 O snapshot `resultBalanceAmount`/`resultBalanceCurrency` já existente no schema armazena o saldo observado após a operação (ou o saldo inalterado em rejeições e pendências). Wallet, transação e ledger são gravados atomicamente. Um flush intermediário insere a transação antes do ledger para respeitar a foreign key, sem confirmar a transação SQL.
 
-Os códigos de rejeição definidos em `WagerTransactionFailureCode` são `INSUFFICIENT_FUNDS`, `ROLLBACK_INSUFFICIENT_FUNDS`, `MONEY_OVERFLOW`, `WALLET_PLAYER_MISMATCH`, `CURRENCY_MISMATCH`, `INVALID_REFERENCE`, `REFERENCE_NOT_PROCESSED`, `REFERENCE_CONTEXT_MISMATCH`, `REFERENCE_AMOUNT_MISMATCH` e `REFERENCE_ALREADY_REVERSED`.
+Os códigos de rejeição definidos em `WagerTransactionFailureCode` incluem `INSUFFICIENT_FUNDS`, `ROLLBACK_INSUFFICIENT_FUNDS`, `MONEY_OVERFLOW`, `WALLET_PLAYER_MISMATCH`, `CURRENCY_MISMATCH`, `INVALID_REFERENCE`, `REFERENCE_NOT_PROCESSED`, `REFERENCE_NOT_FOUND_TIMEOUT`, `REFERENCE_CONTEXT_MISMATCH`, `REFERENCE_AMOUNT_MISMATCH` e `REFERENCE_ALREADY_REVERSED`.
 
-**Fora do escopo de A1:** endpoints HTTP, Inbox/Outbox, SQS, retries/worker de `PENDING_REFERENCE`, observabilidade e política de DLQ. Uma repetição idempotente de uma operação ainda pendente retorna o estado pendente original; a retomada do processamento pertence à etapa de worker.
+**Fora do escopo de A1:** endpoints HTTP, Inbox/Outbox, SQS, retries/worker de `PENDING_REFERENCE`, observabilidade e política de DLQ. Uma repetição idempotente de uma operação ainda pendente retorna o estado pendente, sem iniciar a retomada.
+
+### Retomada financeira de referência pendente
+
+`resumePendingReference(transactionId)` é uma entrada interna, distinta de `execute()`: não cria uma identidade financeira, não recalcula o hash e não altera as regras de replay. Em uma transação PostgreSQL, consulta a wallet associada, bloqueia primeiro a wallet e depois a transação, relê seu estado e reaplica as mesmas validações e regras financeiras. Uma segunda retomada encontra o estado terminal sem duplicar ledger ou eventos. A referência ainda ausente retorna `still_missing`, sem outro evento de pendência; uma referência encontrada que não esteja processada é rejeitada com `REFERENCE_NOT_PROCESSED`, inclusive se estiver pendente. Não há cadeias de pendências.
+
+Um `WIN` com referência ausente utiliza o mesmo worker e as mesmas garantias transacionais de uma reversão pendente. Após encontrar uma `BET` válida, credita uma única vez e remove o job junto ao ledger e à Outbox; após o TTL, se ainda ausente, registra `REFERENCE_NOT_FOUND_TIMEOUT` sem crédito. O snapshot terminal reflete a wallet no momento da conclusão. Um `ROLLBACK` que encontre um `WIN` ainda pendente é rejeitado com `REFERENCE_NOT_PROCESSED`, sem formar uma cadeia; rejeições terminais antigas não são reabertas. Na disputa pelo lock da wallet, se o worker vencer após o TTL e a referência ainda não estiver visível, a rejeição permanece terminal mesmo que a `BET` chegue depois.
+
+Na implantação, atualize ou interrompa todos os workers antigos antes de permitir que consumidores criem pendências de `WIN`: versões antigas não reconhecem esse tipo na retomada e podem bloquear o job.
+
+O agregado substitui o snapshot inicial apenas como parte indivisível da transição pendente para `PROCESSED` ou `REJECTED`; resultados terminais permanecem imutáveis. A wallet, a transação, o ledger e os eventos terminais Outbox compartilham a transação SQL; falhas propagam para rollback. O contexto de evento original é salvo na tabela `wager_pending_reference_contexts` junto à criação da pendência e reutilizado exatamente, inclusive quando não há `causationId`. Antes da retomada, o evento histórico único é comparado ao contexto e à transação persistida, incluindo identidade, referência, valores monetários e snapshot canônicos. Se estiver ausente ou inconsistente, a retomada falha sem efeito financeiro e o worker bloqueia o job para reparação operacional. A migration recupera contextos de pendências antigas apenas quando existe exatamente um evento original de pendência na Outbox; não inventa correlação.
+
+Como a data de criação financeira ainda usa o relógio da aplicação, uma instância com relógio atrasado pode falhar na validação de `processedAt` e precisará ser corrigida antes de nova tentativa.
+
+### Worker de recuperação de referência pendente
+
+A criação de uma pendência grava seu contexto, evento Outbox e job na mesma transação. A migration de jobs faz backfill das pendências existentes: quando não há contexto original recuperável, o job nasce `BLOCKED`, sem inventar correlação ou rejeitar a operação financeira.
+
+O worker é desabilitado por padrão e depende apenas do PostgreSQL. Ele usa lotes limitados e ciclos sem sobreposição. Na seleção usa `FOR UPDATE OF wallet SKIP LOCKED` e depois bloqueia transação e job, nessa ordem. O claim `RUNNING`, com `job_id`, `revision` e `lease_until`, é confirmado em transação curta; a execução usa outra transação e novamente bloqueia wallet → transação → job, verificando o fencing. Não há chamadas externas sob esses locks.
+
+No shutdown, o scheduler cancela o próximo ciclo, impede novos claims e aguarda o trabalho ativo. Se o prazo configurado expirar ou a espera falhar, encerra o processo com código 1 para impedir que o Nest feche dependências sob uma operação em andamento. Um commit enviado antes do encerramento pode ter resultado incerto; a revisão e o estado persistidos resolvem a próxima tentativa.
+
+Na retomada, o `TransactionManager` usa propagação `REQUIRED` para participar da transação externa. Wallet, ledger, snapshot, Outbox e remoção do job terminal confirmam ou revertem juntos. A referência é consultada antes da expiração: se encontrada, aplicam-se as regras financeiras usuais; se ausente após 24 horas, a transação é rejeitada com `REFERENCE_NOT_FOUND_TIMEOUT` e evento Outbox. Antes disso, a ausência apenas reagenda o job.
+
+Ausência e falhas técnicas têm contadores separados; cada uma usa backoff exponencial configurável, por padrão de 1 segundo até 5 minutos. Uma tentativa concluída normalmente zera o contador de falhas técnicas, inclusive quando a referência continua ausente. Um claim vencido sem resultado é contabilizado uma vez como falha técnica. Após oito falhas consecutivas, ou ao constatar contexto ausente ou outro erro de domínio inesperado, o job fica `BLOCKED` e deixa de consumir ciclos. Datas operacionais usam `clock_timestamp()` do PostgreSQL.
+
+Para reparar um contexto ausente, o operador deve recuperar o contexto original verificável e então executar `bun run scripts/unblock-pending-reference.ts <transaction-id>`. O desbloqueio é explícito, exige o contexto e reinicia o TTL de 24 horas; não substitui nem inventa valores. O comando utiliza a conexão PostgreSQL configurada em `.env`. Se o banco estiver indisponível, não é possível registrar contadores ou bloqueios até sua recuperação; a lease preservada permite retomar a contagem posteriormente. O timeout de transação usa `transaction_timeout`, disponível no PostgreSQL 17 ou superior.
+
+O Consumer confirma a Inbox e dá ACK após o commit da pendência durável; a retomada continua independente da Inbox e do SQS. O worker precisa estar habilitado para resolver jobs automaticamente, e jobs `BLOCKED` exigem intervenção operacional.
 
 ### Inbox e Outbox
 
@@ -618,7 +680,15 @@ Mensagens malformadas, conflitos de payload e outras exceções de entrada invá
 
 A serialização canônica preserva e ordena todas as propriedades JSON, inclusive `__proto__`, recursivamente antes do SHA-256. Registros antigos cujo payload contém essa propriedade podem ter um hash diferente do novo cálculo: um redelivery será tratado como conflito e exigirá reconciliação operacional, sem alterar silenciosamente a Inbox existente.
 
-Falhas transitórias e resultados ainda pendentes usam backoff exponencial calculado a partir de `ApproximateReceiveCount`, entre `SQS_CONSUMER_RETRY_BASE_MS` e `SQS_CONSUMER_RETRY_MAX_MS`, arredondado para cima em segundos (limite SQS de 12 horas). O Inbox fica `pending`, com `next_attempt_at` definido pelo relógio PostgreSQL; redelivery antecipado não executa o caso de uso e ajusta a visibilidade ao tempo restante. Quando ocorre rollback da operação financeira, uma transação separada tenta registrar o retry, protegida pelo mesmo lock da Inbox; caso o banco também esteja indisponível, a falha é logada e apenas a visibilidade SQS regula a próxima entrega. Se `ChangeMessageVisibility` falhar, o registro persistido ainda impede processamento antecipado, embora recebimentos extras possam contar para o redrive. A resolução e expiração de `PENDING_REFERENCE` continuam dependendo do worker financeiro próprio, ainda pendente; o redelivery não resolve essa referência por si só.
+Uma nova `PENDING_REFERENCE` é aceita quando transação, contexto original, job, evento Outbox e Inbox `processed` confirmam juntos na transação externa do Consumer. O `execute()` aninhado usa savepoint, não commit independente. O ACK após commit libera o grupo FIFO para a referência posterior; a resolução e a expiração ficam a cargo do worker, sem depender da mensagem original. O `messageId` aceita até 255 caracteres PostgreSQL.
+
+Um replay financeiro pendente bloqueia wallet → transação → job e relê o estado; se o worker já concluiu, aceita o resultado terminal. Enquanto pendente, exige job, contexto e exatamente um evento original íntegro na Outbox, mesmo publicado, usando a mesma verificação financeira da retomada. Isso também se aplica à confirmação de duplicatas e de commit incerto enquanto a transação estiver pendente. O contexto original não é comparado ao ID da nova mensagem nem substituído. Um job `BLOCKED` com contexto e evento íntegros pode ser aceito, mas sua execução requer desbloqueio; registros ausentes ou inconsistentes causam retry técnico, sem ACK. A aplicação não remove eventos publicados: políticas externas de retenção devem preservar o evento original enquanto a pendência existir, ou o replay e a retomada não poderão ser aceitos.
+
+Se o retorno do commit externo for ambíguo, o Consumer consulta a Inbox em nova transação: somente `processed` com hash correspondente permite ACK. A ausência, estado não processado ou indisponibilidade impede ACK. O retry separado usa claim e nunca sobrescreve uma Inbox já processada.
+
+Falhas transitórias e outros resultados não terminais usam backoff exponencial calculado a partir de `ApproximateReceiveCount`, entre `SQS_CONSUMER_RETRY_BASE_MS` e `SQS_CONSUMER_RETRY_MAX_MS`, arredondado para cima em segundos (limite SQS de 12 horas). O Inbox fica `pending`, com `next_attempt_at` definido pelo relógio PostgreSQL; redelivery antecipado não executa o caso de uso e ajusta a visibilidade ao tempo restante. Quando ocorre rollback da operação financeira, uma transação separada tenta registrar o retry, protegida pelo mesmo lock da Inbox; caso o banco também esteja indisponível, a falha é logada e apenas a visibilidade SQS regula a próxima entrega. Se `ChangeMessageVisibility` falhar, o registro persistido ainda impede processamento antecipado, embora recebimentos extras possam contar para o redrive. Falhas técnicas repetidas também podem chegar à DLQ.
+
+O Compose passa `SQS_CONSUMER_MAX_RECEIVE_COUNT` ao LocalStack; seu script de inicialização cria ou atualiza a política de redrive da fila. Alterações na configuração exigem reinicializar o serviço de forma coordenada.
 
 O lock transacional da Inbox e seu lease coordenam instâncias; após expiração ou reinicialização, outro processo pode reivindicar o estado persistido em PostgreSQL. O resultado financeiro continua protegido pelas constraints e idempotência persistida do use case, não pela deduplicação FIFO. Cada ciclo recebe no máximo `SQS_CONSUMER_MAX_BATCH_SIZE` mensagens, uma por receive: o primeiro usa long polling e os demais não aguardam. Assim, o SQS bloqueia o grupo enquanto sua mensagem está invisível, sem consumir tentativas de mensagens posteriores no mesmo lote; grupos distintos podem ser processados em paralelo. Não há receives simultâneos e chamadas concorrentes compartilham o ciclo. A visibilidade deve cobrir o tempo de processamento, pois não há renovação automática; expiração durante o processamento pode permitir redelivery.
 
@@ -721,7 +791,6 @@ A suíte completa deve ser executada com `bun test`; a contagem depende dos test
 ### Próximas fases
 
 - API HTTP e mapeamento consistente de erros para respostas.
-- Worker e retries de transações `PENDING_REFERENCE`.
 - Cenários restantes de A2.3.4: concorrência entre publishers, retries, falha após aceitação e recuperação após reinicialização.
 - DLQ e política de retentativas de mensagens.
 - Reconciliação e consultas.

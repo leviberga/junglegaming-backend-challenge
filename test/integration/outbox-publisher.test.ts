@@ -13,6 +13,7 @@ import type {
 } from '../../src/application/workers/outbox/outbox-worker.options';
 import { Money } from '../../src/domain/shared/value-objects/money';
 import { WalletBalanceChanged } from '../../src/domain/messaging/events/wallet-balance-changed.event';
+import { snapshotJsonObject } from '../../src/domain/messaging/json-object';
 import { Wallet } from '../../src/domain/wallet/wallet';
 import { OutboxMessageEntity } from '../../src/infrastructure/persistence/mikro-orm/entities/outbox-message.entity';
 import { MikroOrmOutboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-outbox.repository';
@@ -118,7 +119,9 @@ describe.skipIf(!integrationConfig)(
               OutboxMessageEntity,
               { eventId: event.eventId },
             );
-            expect(persistedBeforeClaim?.payload).toEqual(event.toJSON());
+            expect(persistedBeforeClaim?.payload).toEqual(
+              snapshotJsonObject(event.toJSON()),
+            );
 
             const firstCycle = await activeWorker.runOnce();
             expect(firstCycle).toMatchObject({

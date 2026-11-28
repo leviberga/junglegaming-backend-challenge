@@ -5,6 +5,7 @@ import type { OpenWalletInput } from './open-wallet.input';
 
 import { Money } from '../../../../domain/shared/value-objects/money';
 import { InvalidWalletError } from '../../../../domain/shared/errors/invalid-wallet.error';
+import { WalletAlreadyExistsError } from '../../../errors/wallet-already-exists.error';
 import { Wallet } from '../../../../domain/wallet/wallet';
 import { WagerTransaction } from '../../../../domain/wager-transaction/wager-transaction';
 import { WagerTransactionKind } from '../../../../domain/wager-transaction/wager-transaction-kind';
@@ -84,9 +85,7 @@ export class OpenWalletUseCase {
         );
 
       if (existingWallet) {
-        throw new InvalidWalletError(
-          'A wallet already exists for this player and currency',
-        );
+        throw new WalletAlreadyExistsError();
       }
 
       const now = new Date();
