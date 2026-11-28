@@ -1,141 +1,260 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Distributed Wagering Processor
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+## Project Overview
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+A NestJS backend for processing wagering transactions against player wallets.
+It is designed to preserve financial consistency when requests race, messages
+are delivered more than once, or a process stops between a database commit and
+message acknowledgement.
 
-## Execução local
+## Key Features
 
-Requisitos: Bun, Docker Compose e portas PostgreSQL, LocalStack e HTTP disponíveis.
+- Processes `BET`, `WIN`, `LOSS`, `REFUND`, and `ROLLBACK` transactions.
+  Positive wallet openings create an internal `OPENING` transaction.
+- Maintains wallet balances and a financial ledger using decimal arithmetic and
+  PostgreSQL `NUMERIC(19,2)`.
+- Protects transaction identities and idempotency keys per provider; replays
+  return the original persisted result without applying the movement again.
+- Persists financial changes and Outbox events in the same PostgreSQL
+  transaction. Wallet row locks serialize concurrent changes to the same wallet.
+- Uses a transactional Inbox for SQS consumption and an Outbox publisher for
+  integration events, with retries and a dead-letter queue for the input queue.
+- Persists missing references as `PENDING_REFERENCE` and recovers them through a
+  scheduled worker, including a terminal timeout.
+- Protects the ledger against ordinary updates, deletes, and truncation with
+  PostgreSQL triggers and privilege revocation.
+- Reconstructs wallet balances from ledger entries without modifying them.
+- Provides REST endpoints, health checks, JSON metrics, and structured logs.
 
-1. Copie `.env.example` para `.env` e ajuste as portas e credenciais locais.
-2. Execute `bun install` e `docker compose up -d --wait`.
-3. Execute `bun run start`. O comando aplica as migrations ao banco `DB_NAME` **antes** de iniciar a aplicação; se a migration falhar, a aplicação não inicia. Também é possível aplicar apenas as migrations com `bun run migration:up`.
-4. Verifique `GET http://localhost:3000/health/live`, `GET http://localhost:3000/health/ready` e `GET http://localhost:3000/metrics`.
+## Architecture
 
-`bun run start:dev`, `start:debug` e `start:prod` também aplicam migrations antes de iniciar. Para `start:prod`, execute `bun run build` primeiro. Os comandos de migration usam o CLI e a configuração MikroORM instalados com as dependências de desenvolvimento; não remova essas dependências antes de executar a migration. Em ambientes com múltiplas instâncias, execute as migrations de forma coordenada antes de liberar as instâncias.
+The domain contains wallet, money, ledger, and transaction rules. Application
+use cases coordinate those rules through repository and transaction interfaces.
+Infrastructure implements PostgreSQL persistence, SQS messaging, and workers;
+NestJS controllers expose the HTTP API.
 
-As variáveis completas estão em `.env.example`:
+The Inbox, financial writes, and Outbox events participate in database
+transactions; the SQS acknowledgement and event publication occur outside
+those transactions. Event delivery is therefore **at least once**, and
+downstream consumers must deduplicate events by `eventId`.
 
-- `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`: conexão e papel efetivo do PostgreSQL. O papel que executa as migrations precisa de privilégios para alterar o schema e aplicar as revogações do ledger. `POSTGRES_*` configura o container local; use credenciais apropriadas fora de desenvolvimento.
-- `AWS_REGION` ou `AWS_DEFAULT_REGION`, `SQS_ENDPOINT_URL` e credenciais AWS configuram o cliente SQS. As credenciais de exemplo são apenas para LocalStack.
-- `SQS_TRANSACTIONS_QUEUE_URL`, `SQS_TRANSACTIONS_DLQ_URL` e `SQS_EVENTS_QUEUE_URL` identificam as filas de entrada, DLQ e eventos.
-- `SQS_CONSUMER_ENABLED`, `OUTBOX_WORKER_ENABLED` e `PENDING_REFERENCE_WORKER_ENABLED` estão como `true` no exemplo. Seus demais parâmetros de polling, lease, retry e shutdown estão documentados no próprio arquivo.
-- `INTEGRATION_DB_NAME` identifica um banco **separado** cujo nome termina em `_test`; somente os testes de integração o criam e migram. Ele não substitui `DB_NAME`.
-- `PORT` é opcional e tem padrão `3000`.
+See [Architecture](docs/ARCHITECTURE.md) for the detailed design, transaction
+boundaries, recovery procedures, and trade-offs.
 
-O Compose fornece PostgreSQL e LocalStack; a aplicação é iniciada no host. O script do LocalStack provisiona as filas. Caso uma fila ou o PostgreSQL não esteja acessível, readiness retorna `503`, mas liveness continua independente.
+## Technology Stack
 
-`GET /metrics` retorna JSON: contadores locais ao processo de transições por status, duplicatas, retries, conflitos de lock, divergências e duração acumulada/quantidade de processamentos; `outboxLagSeconds` é a idade da mensagem não publicada mais antiga, consultada no PostgreSQL; `dlqMessages` é a soma aproximada de mensagens visíveis, invisíveis e atrasadas retornadas pelo SQS. Contadores reiniciam com o processo e não são agregados entre instâncias; os gauges refletem os serviços compartilhados. Se não for possível consultar os gauges, o endpoint retorna `503` em vez de um valor fictício.
+| Component            | Technology                                                             |
+| -------------------- | ---------------------------------------------------------------------- |
+| Application          | TypeScript, NestJS 12, Express                                         |
+| Runtime and tests    | Bun 1.x, Bun Test; Node.js for the Nest CLI and production entry point |
+| Persistence          | PostgreSQL 17, MikroORM 7                                              |
+| Messaging            | Amazon SQS FIFO, AWS SDK for JavaScript v3                             |
+| Local infrastructure | Docker Compose, LocalStack 4.12                                        |
+| Decimal arithmetic   | decimal.js                                                             |
+| Tooling              | TypeScript, Oxlint, Prettier                                           |
 
-Logs dos fluxos financeiros são JSON e incluem os identificadores de correlação disponíveis, sem registrar o payload financeiro completo. O header opcional `X-Correlation-Id` é propagado aos eventos HTTP; se ausente ou inválido, é gerado um novo.
+Dependency versions are specified in [package.json](package.json) and
+[bun.lock](bun.lock); infrastructure image versions are in
+[docker-compose.yml](docker-compose.yml).
 
-## Project setup
+## Prerequisites
 
-```bash
-$ bun install
+- Bun 1.x with package installation support.
+- Node.js 22.17 or newer, as required by the installed MikroORM packages.
+- Docker and Docker Compose v2.
+- Available local ports for PostgreSQL, LocalStack, and the HTTP server
+  (defaults: `5432`, `4566`, and `3000`).
+
+## Getting Started
+
+From the repository root:
+
+1. Install the dependencies:
+
+   ```sh
+   bun install --frozen-lockfile
+   ```
+
+2. Create `.env` from [.env.example](.env.example) **only if `.env` does not
+   already exist**, and adjust local settings if necessary:
+
+   ```sh
+   test -e .env || cp .env.example .env
+   ```
+
+   In PowerShell, use
+   `if (-not (Test-Path .env)) { Copy-Item .env.example .env }` instead.
+
+3. Start the infrastructure and wait for its health checks:
+
+   ```sh
+   docker compose up -d --wait
+   ```
+
+   Compose runs PostgreSQL and LocalStack; the application runs on the host.
+   The LocalStack initialization script creates the FIFO input, DLQ, and event
+   queues.
+
+4. Start the application:
+
+   ```sh
+   bun run start
+   ```
+
+   This command applies pending migrations to `DB_NAME` before starting NestJS;
+   the application does not start if migration fails. To apply migrations
+   separately, run `bun run migration:up`. The migration CLI requires the
+   development dependencies. Coordinate migrations before starting multiple
+   instances.
+
+5. Check the service:
+
+   ```sh
+   curl http://localhost:3000/health/live
+   curl http://localhost:3000/health/ready
+   curl http://localhost:3000/metrics
+   ```
+
+For watch mode use `bun run start:dev`. For the production entry point, run
+`bun run build` followed by `bun run start:prod`; the latter also applies
+migrations first.
+
+## Environment Configuration
+
+[.env.example](.env.example) lists the local configuration:
+
+- `POSTGRES_*` configures the Compose container; `DB_HOST`, `DB_PORT`,
+  `DB_NAME`, `DB_USER`, and `DB_PASSWORD` configure the application's database
+  connection. The migration role needs schema-change privileges.
+- `AWS_DEFAULT_REGION` (or `AWS_REGION`), `SQS_ENDPOINT_URL`, and the AWS
+  credential variables configure LocalStack access. The example credentials
+  are local test values only; use the AWS SDK credential chain for AWS.
+- `SQS_TRANSACTIONS_QUEUE_URL`, `SQS_TRANSACTIONS_DLQ_URL`, and
+  `SQS_EVENTS_QUEUE_URL` identify the input, dead-letter, and event queues.
+- The example enables `SQS_CONSUMER_ENABLED`, `OUTBOX_WORKER_ENABLED`, and
+  `PENDING_REFERENCE_WORKER_ENABLED`; polling, retry, lease, and shutdown
+  settings are listed alongside them.
+- `INTEGRATION_DB_NAME` is a separate integration-test database, not the
+  application database. `PORT` is optional and defaults to `3000`.
+
+Do not commit `.env` or use the example passwords and LocalStack credentials
+outside local development. The example PostgreSQL user is privileged; see
+[Design Decisions and Limitations](#design-decisions-and-limitations).
+
+## API Overview
+
+All monetary amounts in HTTP requests and responses are decimal strings with
+exactly two fractional digits, for example
+`{"amount":"25.00","currency":"BRL"}`. Input currencies must be uppercase
+ISO-4217 codes supported by the runtime. Wallet and player IDs are UUIDs.
+
+| Method and path                                                           | Purpose                                                                                                                                  |
+| ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /wallets`                                                           | Open a wallet with `playerId` and `initialBalance`. A positive balance creates an atomic `OPENING` credit.                               |
+| `GET /wallets/:walletId`                                                  | Read a wallet and its balance.                                                                                                           |
+| `GET /wallets/:walletId/ledger`                                           | Read ledger entries; accepts opaque `cursor` and `limit` (default 50, maximum 100). Returns `items` and `nextCursor`.                    |
+| `POST /wallets/:walletId/reconciliation`                                  | Compare the stored balance with the ledger-derived balance without changing either.                                                      |
+| `POST /wagering/transactions`                                             | Submit a transaction. Requires exactly one nonempty `Idempotency-Key` header, without surrounding whitespace and at most 255 characters. |
+| `GET /wagering/transactions/:transactionId`                               | Read a transaction by internal UUID.                                                                                                     |
+| `GET /providers/:providerId/wagering/transactions/:externalTransactionId` | Read a transaction by provider and external ID.                                                                                          |
+| `GET /health/live`                                                        | Check that the process is alive.                                                                                                         |
+| `GET /health/ready`                                                       | Check PostgreSQL and the configured SQS input queue.                                                                                     |
+| `GET /health/database`                                                    | Check the database connection.                                                                                                           |
+| `GET /metrics`                                                            | Read JSON metrics.                                                                                                                       |
+| `GET /`                                                                   | Return the NestJS sample greeting.                                                                                                       |
+
+Example wallet creation:
+
+```sh
+curl -X POST http://localhost:3000/wallets \
+  -H 'Content-Type: application/json' \
+  -d '{"playerId":"550e8400-e29b-41d4-a716-446655440000","initialBalance":{"amount":"100.00","currency":"BRL"}}'
 ```
 
-## Run tests
+Use the returned wallet `id` and the same `playerId` for a wager:
 
-```bash
-# unit tests
-$ bun run test
-
-# PostgreSQL + LocalStack integration (requires .env and running containers)
-$ bun run test:integration
-
-# test coverage
-$ bun run test:cov
+```sh
+curl -X POST http://localhost:3000/wagering/transactions \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: example-bet-1' \
+  -d '{"providerId":"example-provider","externalTransactionId":"bet-1","walletId":"REPLACE_WITH_WALLET_ID","playerId":"550e8400-e29b-41d4-a716-446655440000","roundId":"round-1","gameId":"game-1","kind":"BET","money":{"amount":"25.00","currency":"BRL"}}'
 ```
 
-## Deployment
+Use new player and transaction identifiers for independent examples.
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+`REFUND` and `ROLLBACK` require `referenceExternalTransactionId`; `WIN` may
+include one. A submitted transaction returns `200` when processed, `202` when
+pending, and `422` for a persisted business rejection. Replays use the status of
+the persisted result. Conflicting identities return `409`; invalid input returns
+`400`, missing resources `404`, and recognized transient infrastructure failures
+`503`.
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+`X-Correlation-Id` is optional. When it is absent or invalid, the application
+generates a correlation ID.
 
-```bash
-$ bun install -g @nestjs/mau
-$ mau deploy
+## Testing
+
+```sh
+# Unit tests, including the tests beside application source
+bun test test/unit src
+
+# PostgreSQL + LocalStack integration tests, with preflight and migrations
+bun run test:integration
+
+# Complete suite; when integration is configured, prepare it with the command above first
+bun test
+
+# Production build, type checking, and lint
+bun run build
+bunx tsc --noEmit
+bun run lint
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+The integration preflight requires local PostgreSQL and LocalStack, creates
+`INTEGRATION_DB_NAME` if necessary, and applies migrations to that database.
+Its name must end in `_test` and differ from both `DB_NAME` and `POSTGRES_DB`.
+Integration tests may be skipped by `bun test` when no integration configuration
+is present; a partial configuration fails rather than silently skipping.
+
+Tests cover financial rules and rollback, concurrent wagers and idempotency,
+ledger integrity and reconstruction, Inbox/Outbox and SQS recovery, and HTTP
+contracts. Some integration tests use separate processes and real PostgreSQL
+and LocalStack services.
 
 ## Observability
 
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
+`/health/live` is independent of external dependencies. `/health/ready` checks
+PostgreSQL and the input SQS queue and returns `503` when either is unavailable;
+worker backlog does not determine readiness.
 
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
+`/metrics` returns JSON with transaction status counts, duplicates, retries,
+lock conflicts, reconciliation divergences, processing duration/count, Outbox
+lag, and approximate DLQ depth. Counters are process-local and reset on restart;
+the database and SQS gauges are queried on demand. The endpoint returns `503`
+if those gauges cannot be collected.
 
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
+HTTP, consumer, publisher, and worker flows use structured JSON logs with
+available correlation and entity identifiers, without logging full financial
+payloads.
 
-To add it to this project, run this and approve the code it prints at [observe.nestjs.com/link](https://observe.nestjs.com/link) - signing up for free if you have no account:
+## Project Documentation
 
-```bash
-$ npx @nestjs/observe link
-```
+- [Architecture and design decisions](docs/ARCHITECTURE.md)
+- [Original challenge requirements](docs/CHALLENGE.md)
 
-It installs `@nestjs/observe`, wires it into `AppModule` and `main.ts`, and writes the app key and secret into `.env`, which every `nest start` script (`start`, `start:dev`, `start:debug`) then loads. In production, set `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in the environment instead.
+## Design Decisions and Limitations
 
-Or do it by hand:
-
-```bash
-$ bun install @nestjs/observe
-```
-
-Then follow the [setup guide](https://docs.nestjs.com/observability/sdk) - it takes a single import and an app key.
-
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
-
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+- There is no authentication or authorization. The API and provider-scoped
+  queries must not be exposed as a security boundary.
+- FIFO deduplication is time-limited, and Outbox delivery can be duplicated;
+  downstream consumers need persistent deduplication. No global or per-aggregate
+  publication order is guaranteed across publishers.
+- The local Compose PostgreSQL role is a superuser and owns the tables. Ledger
+  triggers block ordinary DML, but an owner or superuser can disable the
+  protection. A less-privileged application role and an audited administrative
+  maintenance process are needed outside this local setup.
+- Reconciliation reports discrepancies; it does not repair balances or create
+  compensating ledger entries. Metrics are not persisted or aggregated across
+  instances.
+- A pending reference relies on its persisted context and original Outbox event;
+  external retention policies must preserve that event until resolution.

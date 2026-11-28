@@ -15,7 +15,7 @@ O projeto prioriza:
 - Separação de responsabilidades e isolamento do domínio.
 - Testabilidade e observabilidade.
 
-A arquitetura será desenvolvida incrementalmente, começando pela fundação técnica e pelo domínio, antes da implementação dos fluxos de processamento.
+A arquitetura foi desenvolvida incrementalmente, da fundação técnica e do domínio aos fluxos de processamento.
 
 ## 2. Stack tecnológica
 
@@ -43,7 +43,7 @@ O TypeScript utiliza `strict` mode, mantendo verificações rigorosas de tipos e
 
 O projeto segue princípios de Domain-Driven Design (DDD), separando o domínio das tecnologias e mecanismos externos.
 
-A estrutura planejada é:
+A estrutura principal é:
 
 ```text
 src/
@@ -52,7 +52,7 @@ src/
 │   │   ├── errors/
 │   │   └── value-objects/
 │   ├── wallet/
-│   ├── wager/
+│   ├── wager-transaction/
 │   └── ...
 │
 ├── application/
@@ -64,6 +64,8 @@ src/
 │   └── ...
 │
 ├── health/
+├── observability/
+├── presentation/
 │
 ├── app.module.ts
 └── main.ts
@@ -77,8 +79,6 @@ docs/
 ├── ARCHITECTURE.md
 └── CHALLENGE.md
 ```
-
-A estrutura será expandida conforme os módulos forem implementados.
 
 ### Domain
 
@@ -96,7 +96,7 @@ Implementa os detalhes técnicos, como persistência, integração com mensageri
 
 ### Presentation
 
-A camada de entrada HTTP será implementada utilizando controllers e DTOs do NestJS, mantendo as regras de negócio fora dos controllers.
+A camada de entrada HTTP usa controllers NestJS e validações de entrada, mantendo as regras de negócio nos casos de uso e no domínio.
 
 ## 4. Infraestrutura e persistência
 
@@ -104,7 +104,7 @@ A camada de entrada HTTP será implementada utilizando controllers e DTOs do Nes
 
 O PostgreSQL é o banco de dados principal.
 
-A persistência será utilizada para armazenar carteiras, transações, registros financeiros e informações necessárias à idempotência e ao processamento assíncrono.
+A persistência armazena carteiras, transações, registros financeiros e informações necessárias à idempotência e ao processamento assíncrono.
 
 Valores monetários persistidos utilizarão `NUMERIC(19,2)`, evitando os problemas de precisão associados a tipos de ponto flutuante.
 
@@ -389,11 +389,11 @@ Cada erro possui um código identificador estável:
 
 A hierarquia permite identificar erros de negócio sem acoplar o domínio a exceções HTTP ou mecanismos específicos do NestJS.
 
-O tratamento e o mapeamento desses erros para respostas HTTP ou falhas de processamento serão responsabilidade das camadas externas.
+O tratamento e o mapeamento desses erros para respostas HTTP ou falhas de processamento são responsabilidade das camadas externas.
 
 ## 7. Integridade financeira e processamento distribuído
 
-Esta seção registra os componentes já implementados e as garantias previstas para as próximas etapas.
+Esta seção registra os componentes implementados e suas garantias e limitações.
 
 ### WagerTransaction
 
@@ -460,7 +460,7 @@ O snapshot `resultBalanceAmount`/`resultBalanceCurrency` já existente no schema
 
 Os códigos de rejeição definidos em `WagerTransactionFailureCode` incluem `INSUFFICIENT_FUNDS`, `ROLLBACK_INSUFFICIENT_FUNDS`, `MONEY_OVERFLOW`, `WALLET_PLAYER_MISMATCH`, `CURRENCY_MISMATCH`, `INVALID_REFERENCE`, `REFERENCE_NOT_PROCESSED`, `REFERENCE_NOT_FOUND_TIMEOUT`, `REFERENCE_CONTEXT_MISMATCH`, `REFERENCE_AMOUNT_MISMATCH` e `REFERENCE_ALREADY_REVERSED`.
 
-**Fora do escopo de A1:** endpoints HTTP, Inbox/Outbox, SQS, retries/worker de `PENDING_REFERENCE`, observabilidade e política de DLQ. Uma repetição idempotente de uma operação ainda pendente retorna o estado pendente, sem iniciar a retomada.
+**Escopo histórico de A1:** endpoints HTTP, Inbox/Outbox, SQS, retries/worker de `PENDING_REFERENCE`, observabilidade e política de DLQ foram implementados em etapas posteriores. Uma repetição idempotente de uma operação ainda pendente retorna o estado pendente, sem iniciar a retomada.
 
 ### Retomada financeira de referência pendente
 
@@ -501,9 +501,9 @@ Os modelos `InboxMessage` e `OutboxMessage` e seus repositórios são independen
 - `OutboxRepository.save` é somente inserção: IDs existentes falham pela constraint, sem sobrescrever lease ou estado de publicação. Alterações em mensagens reivindicadas usam exclusivamente transições condicionais pelo token atual.
 - `findDueUnpublished` permanece disponível como consulta, mas não reivindica linhas nem atribui lease. Publishers concorrentes devem usar o claim transacional, que seleciona mensagens vencidas com `FOR UPDATE SKIP LOCKED` e persiste leases UUID antes de retornar.
 - Valores monetários em payloads de integração devem usar `MoneyProps` (`amount` decimal como string e `currency`), nunca `number`.
-- As gravações dos repositórios participam da mesma transação PostgreSQL quando chamadas pelo mesmo `EntityManager` dentro de `TransactionManager.runInTransaction()`. A2.1 fornece essa persistência compartilhada, mas ainda não altera o caso de uso financeiro A1 nem grava eventos financeiros.
+- As gravações dos repositórios participam da mesma transação PostgreSQL quando chamadas pelo mesmo `EntityManager` dentro de `TransactionManager.runInTransaction()`. A2.1 forneceu essa persistência compartilhada; a integração com o caso de uso financeiro e os eventos foi adicionada em A2.2.
 
-O escopo de A2.1 não incluía publisher, polling, worker, consumer SQS, retries automáticos, DLQ ou claim concorrente; o claim concorrente e as transições de lease/retry foram adicionados em A2.3.1. A publicação externa continua fora do escopo atual e só deve ocorrer após a reivindicação persistida, fora da transação do claim.
+O escopo de A2.1 não incluía publisher, polling, worker, consumer SQS, retries automáticos, DLQ ou claim concorrente; essas capacidades foram adicionadas nas etapas posteriores. A publicação externa ocorre após a reivindicação persistida, fora da transação do claim.
 
 #### Eventos financeiros e Transactional Outbox — A2.2
 
@@ -524,9 +524,9 @@ Todos os caminhos descarregam (`flush`) as gravações financeiras antes da prim
 
 `WalletBalanceChanged` usa direção e valores do lançamento efetivamente criado no ledger; não infere a direção a partir do tipo da operação. Replays idempotentes retornam a transação existente sem criar novos eventos. Falhas de validação anteriores à persistência também não produzem eventos.
 
-`EventContext` é recebido pelos casos de uso quando o chamador possui contexto de requisição; se omitido, `createEventContext` gera um `correlationId` UUID no limite do caso de uso. Adaptadores futuros devem encaminhar o correlation ID de entrada quando existente e podem fornecer o identificador da mensagem/ comando como `causationId`. Nenhum dos dois campos é derivado de `idempotencyKey` ou de referência financeira.
+`EventContext` é recebido pelos casos de uso quando o chamador possui contexto de requisição; se omitido, `createEventContext` gera um `correlationId` UUID no limite do caso de uso. Os adaptadores HTTP e SQS encaminham o contexto disponível; adaptadores adicionais devem fazer o mesmo e podem fornecer o identificador da mensagem/comando como `causationId`. Nenhum dos dois campos é derivado de `idempotencyKey` ou de referência financeira.
 
-Os eventos não publicam diretamente no SQS. A entrega e o claim concorrente continuam fora desta etapa.
+Os casos de uso não publicam diretamente no SQS; o claim concorrente e a entrega são realizados pelos componentes Outbox descritos a seguir.
 
 #### Claim, lease e retry da Outbox — A2.3.1
 
@@ -575,9 +575,9 @@ O `.env.example` habilita o worker para o ambiente local. Na configuração da a
 
 ### SQS e workers
 
-O SQS será utilizado para desacoplar a entrada de operações do processamento assíncrono.
+O SQS desacopla a entrada de operações do processamento assíncrono.
 
-Os workers deverão considerar:
+Os workers implementam:
 
 - Processamento idempotente.
 - Retries controlados.
@@ -703,7 +703,7 @@ bun test test/integration/outbox-publisher-recovery.test.ts
 
 ### Testes de concorrência e idempotência
 
-Os testes unitários de A1 cobrem as regras de débito/crédito, `LOSS`, referências, reversões, snapshot, conflitos de payload, normalização monetária, códigos de rejeição e rollback simulado. Os cenários com várias conexões são exercitados pelos testes PostgreSQL de integração, incluindo a disputa do Outbox Publisher entre três processos independentes.
+Os testes unitários de A1 cobrem as regras de débito/crédito, `LOSS`, referências, reversões, snapshot, conflitos de payload, normalização monetária, códigos de rejeição e rollback simulado. Os testes de integração incluem 50 apostas idênticas concorrentes, disputa por saldo, processamento financeiro em três processos independentes, recuperação após encerramento do consumer antes do ACK, reconstrução do ledger e deduplicação downstream de um evento duplicado.
 
 ### Testes do módulo Health
 
@@ -786,15 +786,11 @@ A suíte completa deve ser executada com `bun test`; a contagem depende dos test
 - [x] Testes unitários e integração PostgreSQL para concorrência, idempotência e rollback.
 - [x] Documentação das decisões e dos limites desta etapa.
 
-**Suíte atual: 205 testes passando e nenhum teste falhando.**
+**Ao fim desta fase: 205 testes passando e nenhum teste falhando.**
 
-### Próximas fases
+### Etapas posteriores
 
-- API HTTP e mapeamento consistente de erros para respostas.
-- Cenários restantes de A2.3.4: concorrência entre publishers, retries, falha após aceitação e recuperação após reinicialização.
-- DLQ e política de retentativas de mensagens.
-- Reconciliação e consultas.
-- Observabilidade.
+As etapas posteriores implementaram API HTTP, consultas e reconciliação, publisher e consumer SQS com retries e DLQ, recuperação de referências pendentes, observabilidade e testes de aceitação. Os detalhes e limites estão nas seções anteriores.
 
 ## 10. Princípios de implementação
 
