@@ -11,6 +11,12 @@ export class InboxMessage {
   private readonly receivedTimestamp: number;
   private processedTimestamp?: number;
   private readonly payloadSnapshot: JsonObject;
+  private statusValue: 'pending' | 'processing' | 'processed';
+  private processingTokenValue?: string;
+  private leaseUntilTimestamp?: number;
+  private receiveCountValue: number;
+  private nextAttemptTimestamp: number;
+  private lastErrorValue?: string;
 
   private constructor(
     public readonly id: string,
@@ -20,10 +26,23 @@ export class InboxMessage {
     payload: unknown,
     receivedAt: Date,
     processedAt?: Date,
+    status: 'pending' | 'processing' | 'processed' = 'pending',
+    processingToken?: string,
+    leaseUntil?: Date,
+    receiveCount = 0,
+    nextAttemptAt?: Date,
+    lastError?: string,
   ) {
     this.payloadSnapshot = snapshotJsonObject(payload);
     this.receivedTimestamp = receivedAt.getTime();
     this.processedTimestamp = processedAt?.getTime();
+    this.statusValue = status;
+    this.processingTokenValue = processingToken;
+    this.leaseUntilTimestamp = leaseUntil?.getTime();
+    this.receiveCountValue = receiveCount;
+    this.nextAttemptTimestamp =
+      nextAttemptAt?.getTime() ?? receivedAt.getTime();
+    this.lastErrorValue = lastError;
   }
 
   static receive(props: ReceiveInboxMessageProps): InboxMessage {
@@ -36,6 +55,13 @@ export class InboxMessage {
       props.payloadHash,
       props.payload,
       props.receivedAt,
+      undefined,
+      props.status ?? 'pending',
+      props.processingToken,
+      props.leaseUntil,
+      props.receiveCount ?? 0,
+      props.nextAttemptAt,
+      props.lastError,
     );
   }
 
@@ -50,6 +76,12 @@ export class InboxMessage {
       props.payload,
       props.receivedAt,
       props.processedAt,
+      props.status ?? (props.processedAt ? 'processed' : 'pending'),
+      props.processingToken,
+      props.leaseUntil,
+      props.receiveCount ?? 0,
+      props.nextAttemptAt,
+      props.lastError,
     );
   }
 
@@ -76,6 +108,33 @@ export class InboxMessage {
     }
 
     this.processedTimestamp = at.getTime();
+    this.statusValue = 'processed';
+    this.processingTokenValue = undefined;
+    this.leaseUntilTimestamp = undefined;
+    this.lastErrorValue = undefined;
+  }
+
+  claim(processingToken: string, leaseUntil: Date, at: Date): void {
+    assertValidDate(at, 'claim');
+    assertValidDate(leaseUntil, 'processing lease');
+    this.statusValue = 'processing';
+    this.processingTokenValue = processingToken;
+    this.leaseUntilTimestamp = leaseUntil.getTime();
+    this.receiveCountValue += 1;
+    this.nextAttemptTimestamp = at.getTime();
+  }
+
+  scheduleRetry(at: Date, error: string, retryAt: Date): void {
+    assertValidDate(at, 'retry');
+    assertValidDate(retryAt, 'next attempt');
+    if (!error.trim()) {
+      throw new InboxMessageError('Inbox retry error must not be empty');
+    }
+    this.statusValue = 'pending';
+    this.processingTokenValue = undefined;
+    this.leaseUntilTimestamp = undefined;
+    this.nextAttemptTimestamp = retryAt.getTime();
+    this.lastErrorValue = error;
   }
 
   get payload(): JsonObject {
@@ -94,6 +153,32 @@ export class InboxMessage {
 
   get isProcessed(): boolean {
     return this.processedTimestamp !== undefined;
+  }
+
+  get status(): 'pending' | 'processing' | 'processed' {
+    return this.statusValue;
+  }
+
+  get processingToken(): string | undefined {
+    return this.processingTokenValue;
+  }
+
+  get leaseUntil(): Date | undefined {
+    return this.leaseUntilTimestamp === undefined
+      ? undefined
+      : new Date(this.leaseUntilTimestamp);
+  }
+
+  get receiveCount(): number {
+    return this.receiveCountValue;
+  }
+
+  get nextAttemptAt(): Date {
+    return new Date(this.nextAttemptTimestamp);
+  }
+
+  get lastError(): string | undefined {
+    return this.lastErrorValue;
   }
 }
 

@@ -52,4 +52,22 @@ export class InboxMessageEntity {
 
   @Property({ type: Date, columnType: 'timestamptz', nullable: true })
   processedAt?: Date;
+
+  @Property({ type: 'string', length: 20, default: 'pending' })
+  status!: 'pending' | 'processing' | 'processed';
+
+  @Property({ type: 'uuid', nullable: true })
+  processingToken?: string;
+
+  @Property({ type: Date, columnType: 'timestamptz', nullable: true })
+  leaseUntil?: Date;
+
+  @Property({ type: 'integer', default: 0 })
+  receiveCount!: number;
+
+  @Property({ type: Date, columnType: 'timestamptz' })
+  nextAttemptAt!: Date;
+
+  @Property({ type: 'text', nullable: true })
+  lastError?: string;
 }

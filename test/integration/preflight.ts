@@ -1,4 +1,9 @@
-import { ListQueuesCommand } from '@aws-sdk/client-sqs';
+import { resolve } from 'node:path';
+import {
+  GetQueueAttributesCommand,
+  GetQueueUrlCommand,
+  ListQueuesCommand,
+} from '@aws-sdk/client-sqs';
 import { MikroORM } from '@mikro-orm/postgresql';
 
 import mikroOrmConfig from '../../mikro-orm.config';
@@ -18,6 +23,7 @@ async function main(): Promise<void> {
   const sqsConfig = getLocalStackSqsConfig();
 
   await verifyLocalStackQueue(sqsConfig);
+  await verifyWagerTransactionQueues(sqsConfig);
   await ensureIntegrationDatabase(database);
   await applyMigrations(database);
 
@@ -88,12 +94,73 @@ async function verifyLocalStackQueue(
   config: ReturnType<typeof getLocalStackSqsConfig>,
 ): Promise<void> {
   const client = createLocalStackSqsClient(config);
+
   try {
     const response = await client.send(new ListQueuesCommand({}), {
       abortSignal: AbortSignal.timeout(SERVICE_TIMEOUT_MS),
     });
+
     if (response.$metadata.httpStatusCode !== 200) {
       throw new Error('LocalStack SQS did not confirm service availability');
+    }
+  } finally {
+    client.destroy();
+  }
+}
+
+async function verifyWagerTransactionQueues(
+  config: ReturnType<typeof getLocalStackSqsConfig>,
+): Promise<void> {
+  const client = createLocalStackSqsClient(config);
+
+  try {
+    const dlqUrl = (
+      await client.send(
+        new GetQueueUrlCommand({ QueueName: 'wager-transactions-dlq.fifo' }),
+        { abortSignal: AbortSignal.timeout(SERVICE_TIMEOUT_MS) },
+      )
+    ).QueueUrl;
+
+    if (!dlqUrl) {
+      throw new Error('wager-transactions-dlq.fifo is missing from LocalStack');
+    }
+
+    const mainUrl = (
+      await client.send(
+        new GetQueueUrlCommand({ QueueName: 'wager-transactions.fifo' }),
+        { abortSignal: AbortSignal.timeout(SERVICE_TIMEOUT_MS) },
+      )
+    ).QueueUrl;
+
+    if (!mainUrl) {
+      throw new Error('wager-transactions.fifo is missing from LocalStack');
+    }
+
+    const attributes = await client.send(
+      new GetQueueAttributesCommand({
+        QueueUrl: mainUrl,
+        AttributeNames: ['RedrivePolicy'],
+      }),
+      { abortSignal: AbortSignal.timeout(SERVICE_TIMEOUT_MS) },
+    );
+
+    const redrivePolicy = attributes.Attributes?.RedrivePolicy;
+
+    if (!redrivePolicy) {
+      throw new Error('wager-transactions.fifo does not have a RedrivePolicy');
+    }
+
+    const policy = JSON.parse(redrivePolicy) as {
+      deadLetterTargetArn?: string;
+      maxReceiveCount?: number;
+    };
+
+    if (
+      !policy.deadLetterTargetArn?.endsWith(':wager-transactions-dlq.fifo') ||
+      !Number.isSafeInteger(policy.maxReceiveCount) ||
+      (policy.maxReceiveCount ?? 0) < 1
+    ) {
+      throw new Error('wager-transactions.fifo has an invalid RedrivePolicy');
     }
   } finally {
     client.destroy();
@@ -120,12 +187,16 @@ export function isPostgresDuplicateDatabaseError(error: unknown): boolean {
   );
 }
 
-if (import.meta.main) {
-  await main().catch((error: unknown) => {
+if (
+  process.argv[1] &&
+  resolve(process.argv[1]) === resolve('test/integration/preflight.ts')
+) {
+  void main().catch((error: unknown) => {
     const description =
       error instanceof Error
         ? `${error.name}: ${error.message}`
         : String(error);
+
     console.error(`Integration preflight failed: ${description}`);
     process.exitCode = 1;
   });

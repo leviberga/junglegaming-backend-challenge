@@ -1,10 +1,13 @@
 import { describe, expect, it, spyOn } from 'bun:test';
 
 import {
-  hasIntegrationDatabaseEnvironment,
+  readOptionalIntegrationDatabaseConfig,
   readIntegrationDatabaseConfig,
 } from './integration-database';
-import { resolveAwsRegion } from './localstack-sqs';
+import {
+  readOptionalSqsIntegrationConfig,
+  resolveAwsRegion,
+} from './localstack-sqs';
 import { withCleanupPreservingError } from './with-cleanup-preserving-error';
 
 const validDatabaseEnvironment: Record<string, string | undefined> = {
@@ -17,7 +20,85 @@ const validDatabaseEnvironment: Record<string, string | undefined> = {
   INTEGRATION_DB_NAME: 'wagering_test',
 };
 
+const validIntegrationEnvironment = {
+  ...validDatabaseEnvironment,
+  SQS_ENDPOINT_URL: 'http://localhost:4566',
+  AWS_ACCESS_KEY_ID: 'test',
+  AWS_SECRET_ACCESS_KEY: 'test',
+  AWS_DEFAULT_REGION: 'us-east-1',
+};
+
 describe('integration database configuration', () => {
+  it('skips database and SQS integration when no configuration is present', () => {
+    expect(readOptionalIntegrationDatabaseConfig({})).toBeUndefined();
+    expect(readOptionalSqsIntegrationConfig({})).toBeUndefined();
+  });
+
+  it('validates complete database and SQS configuration', () => {
+    expect(
+      readOptionalIntegrationDatabaseConfig(validDatabaseEnvironment),
+    ).toMatchObject({ databaseName: 'wagering_test' });
+    expect(
+      readOptionalSqsIntegrationConfig(validIntegrationEnvironment),
+    ).toMatchObject({
+      database: { databaseName: 'wagering_test' },
+      sqs: { endpoint: 'http://localhost:4566', region: 'us-east-1' },
+    });
+  });
+
+  it('rejects partial database or SQS configuration instead of skipping', () => {
+    for (const key of [
+      'DB_HOST',
+      'DB_PORT',
+      'DB_NAME',
+      'POSTGRES_DB',
+      'DB_USER',
+      'DB_PASSWORD',
+      'INTEGRATION_DB_NAME',
+      'POSTGRES_PORT',
+      'LOCALSTACK_PORT',
+      'SQS_ENDPOINT_URL',
+      'SQS_EVENTS_QUEUE_URL',
+      'SQS_TRANSACTIONS_QUEUE_URL',
+      'SQS_TRANSACTIONS_DLQ_URL',
+      'AWS_ACCESS_KEY_ID',
+      'AWS_SECRET_ACCESS_KEY',
+      'AWS_REGION',
+      'AWS_DEFAULT_REGION',
+    ]) {
+      expect(() =>
+        readOptionalIntegrationDatabaseConfig({ [key]: 'set' }),
+      ).toThrow();
+    }
+
+    expect(() =>
+      readOptionalIntegrationDatabaseConfig({ DB_HOST: 'localhost' }),
+    ).toThrow('INTEGRATION_DB_NAME is required');
+    expect(() =>
+      readOptionalIntegrationDatabaseConfig({
+        SQS_ENDPOINT_URL: 'http://localhost:4566',
+      }),
+    ).toThrow('DB_HOST is required');
+    expect(() =>
+      readOptionalIntegrationDatabaseConfig({ DB_HOST: '' }),
+    ).toThrow('DB_HOST is required');
+    expect(() =>
+      readOptionalSqsIntegrationConfig(validDatabaseEnvironment),
+    ).toThrow('SQS_ENDPOINT_URL is required');
+    expect(() =>
+      readOptionalSqsIntegrationConfig({
+        ...validIntegrationEnvironment,
+        AWS_SECRET_ACCESS_KEY: undefined,
+      }),
+    ).toThrow('AWS_SECRET_ACCESS_KEY is required');
+    expect(() =>
+      readOptionalSqsIntegrationConfig({
+        ...validIntegrationEnvironment,
+        AWS_DEFAULT_REGION: undefined,
+      }),
+    ).toThrow('AWS_REGION or AWS_DEFAULT_REGION is required');
+  });
+
   it('requires INTEGRATION_DB_NAME', () => {
     expect(() =>
       readIntegrationDatabaseConfig({
@@ -38,7 +119,13 @@ describe('integration database configuration', () => {
 
   it('rejects the application database name', () => {
     expect(() =>
-      readIntegrationDatabaseConfig({
+      readOptionalSqsIntegrationConfig({
+        ...validIntegrationEnvironment,
+        DB_NAME: 'wagering_test',
+      }),
+    ).toThrow('separate from DB_NAME and POSTGRES_DB');
+    expect(() =>
+      readOptionalIntegrationDatabaseConfig({
         ...validDatabaseEnvironment,
         DB_NAME: 'wagering_test',
       }),
@@ -62,15 +149,6 @@ describe('integration database configuration', () => {
       port: 5432,
       databaseName: 'wagering_test',
     });
-  });
-
-  it('recognizes partial database configuration so it cannot silently skip', () => {
-    expect(
-      hasIntegrationDatabaseEnvironment({
-        DB_HOST: 'localhost',
-      }),
-    ).toBe(true);
-    expect(hasIntegrationDatabaseEnvironment({})).toBe(false);
   });
 });
 

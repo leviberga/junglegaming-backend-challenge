@@ -9,6 +9,7 @@ import {
   SQS_PUBLISH_TIMEOUT_MS,
   SqsIntegrationEventPublisher,
 } from './sqs-integration-event-publisher';
+import { SqsWagerTransactionConsumer } from './sqs-wager-transaction-consumer';
 
 export { SQS_PUBLISH_TIMEOUT_MS } from './sqs-integration-event-publisher';
 
@@ -47,6 +48,7 @@ const MAX_TIMER_DELAY_MS = 2_147_483_647;
       provide: INTEGRATION_EVENT_PUBLISHER,
       useClass: SqsIntegrationEventPublisher,
     },
+    SqsWagerTransactionConsumer,
   ],
   exports: [
     INTEGRATION_EVENT_PUBLISHER,

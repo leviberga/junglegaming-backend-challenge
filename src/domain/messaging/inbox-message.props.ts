@@ -8,6 +8,12 @@ export interface InboxMessageProps {
   payload: JsonObject;
   receivedAt: Date;
   processedAt?: Date;
+  status?: 'pending' | 'processing' | 'processed';
+  processingToken?: string;
+  leaseUntil?: Date;
+  receiveCount?: number;
+  nextAttemptAt?: Date;
+  lastError?: string;
 }
 
 export interface ReceiveInboxMessageProps extends Omit<

@@ -18,31 +18,18 @@ import { OutboxMessageEntity } from '../../src/infrastructure/persistence/mikro-
 import { MikroOrmOutboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-outbox.repository';
 import { SqsIntegrationEventPublisher } from '../../src/infrastructure/messaging/sqs/sqs-integration-event-publisher';
 import {
-  resolveAwsRegion,
+  readOptionalSqsIntegrationConfig,
   withTemporaryFifoQueue,
 } from './helpers/localstack-sqs';
-import {
-  hasIntegrationDatabaseEnvironment,
-  readIntegrationDatabaseConfig,
-} from './helpers/integration-database';
 import { withCleanupPreservingError } from './helpers/with-cleanup-preserving-error';
 
 const PUBLISH_TIMEOUT_MS = 5_000;
 const LEASE_MARGIN_MS = 5_000;
 
-const databaseConfig = hasIntegrationDatabaseEnvironment()
-  ? readIntegrationDatabaseConfig()
-  : undefined;
-const sqsEnvironmentConfigured = [
-  process.env.SQS_ENDPOINT_URL,
-  process.env.AWS_ACCESS_KEY_ID,
-  process.env.AWS_SECRET_ACCESS_KEY,
-  resolveAwsRegion(),
-].every((value) => Boolean(value?.trim()));
-const integrationEnvironmentConfigured =
-  databaseConfig !== undefined && sqsEnvironmentConfigured;
+const integrationConfig = readOptionalSqsIntegrationConfig();
+const databaseConfig = integrationConfig?.database;
 
-describe.skipIf(!integrationEnvironmentConfigured)(
+describe.skipIf(!integrationConfig)(
   'Outbox publisher PostgreSQL + LocalStack integration',
   () => {
     let orm: MikroORM;

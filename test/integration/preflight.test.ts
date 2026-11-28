@@ -9,15 +9,12 @@ import {
   isPostgresDuplicateDatabaseError,
 } from './preflight';
 import {
-  hasIntegrationDatabaseEnvironment,
-  readIntegrationDatabaseConfig,
+  readOptionalIntegrationDatabaseConfig,
   type IntegrationDatabaseConfig,
 } from './helpers/integration-database';
 import { withCleanupPreservingError } from './helpers/with-cleanup-preserving-error';
 
-const databaseConfig = hasIntegrationDatabaseEnvironment()
-  ? readIntegrationDatabaseConfig()
-  : undefined;
+const databaseConfig = readOptionalIntegrationDatabaseConfig();
 
 describe('integration database creation preflight', () => {
   it('recognizes PostgreSQL duplicate-database errors from concurrent creation', () => {

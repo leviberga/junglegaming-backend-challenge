@@ -287,7 +287,9 @@ function createPublisher(
   timeoutMs = 10_000,
   timeoutScheduler: TimeoutScheduler = new ManualTimeoutScheduler(),
 ): SqsIntegrationEventPublisher {
-  const config: Record<string, string> = {};
+  const config: Record<string, string> = {
+    SQS_EVENTS_QUEUE_URL: '',
+  };
   if (configuredQueueUrl !== undefined) {
     config.SQS_EVENTS_QUEUE_URL = configuredQueueUrl;
   }

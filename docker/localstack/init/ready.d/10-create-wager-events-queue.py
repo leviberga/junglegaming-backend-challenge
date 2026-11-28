@@ -16,3 +16,27 @@ sqs.create_queue(
         "ContentBasedDeduplication": "false",
     },
 )
+
+dlq_url = sqs.create_queue(
+    QueueName="wager-transactions-dlq.fifo",
+    Attributes={
+        "FifoQueue": "true",
+        "ContentBasedDeduplication": "false",
+    },
+)["QueueUrl"]
+dlq_arn = sqs.get_queue_attributes(
+    QueueUrl=dlq_url,
+    AttributeNames=["QueueArn"],
+)["Attributes"]["QueueArn"]
+
+sqs.create_queue(
+    QueueName="wager-transactions.fifo",
+    Attributes={
+        "FifoQueue": "true",
+        "ContentBasedDeduplication": "false",
+        "RedrivePolicy": __import__("json").dumps({
+            "deadLetterTargetArn": dlq_arn,
+            "maxReceiveCount": int(os.environ.get("SQS_CONSUMER_MAX_RECEIVE_COUNT", "5")),
+        }),
+    },
+)

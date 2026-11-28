@@ -16,20 +16,36 @@ export interface IntegrationDatabaseConfig {
   password: string;
 }
 
-const DATABASE_ENVIRONMENT_KEYS = [
-  'DB_HOST',
-  'DB_PORT',
-  'DB_NAME',
-  'POSTGRES_DB',
-  'DB_USER',
-  'DB_PASSWORD',
-  'INTEGRATION_DB_NAME',
-] as const;
-
-export function hasIntegrationDatabaseEnvironment(
+export function hasIntegrationEnvironment(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
-  return DATABASE_ENVIRONMENT_KEYS.some((key) => Boolean(env[key]?.trim()));
+  return [
+    env.DB_HOST,
+    env.DB_PORT,
+    env.DB_NAME,
+    env.POSTGRES_DB,
+    env.DB_USER,
+    env.DB_PASSWORD,
+    env.INTEGRATION_DB_NAME,
+    env.POSTGRES_PORT,
+    env.LOCALSTACK_PORT,
+    env.SQS_ENDPOINT_URL,
+    env.SQS_EVENTS_QUEUE_URL,
+    env.SQS_TRANSACTIONS_QUEUE_URL,
+    env.SQS_TRANSACTIONS_DLQ_URL,
+    env.AWS_ACCESS_KEY_ID,
+    env.AWS_SECRET_ACCESS_KEY,
+    env.AWS_REGION,
+    env.AWS_DEFAULT_REGION,
+  ].some((value) => value !== undefined);
+}
+
+export function readOptionalIntegrationDatabaseConfig(
+  env: Record<string, string | undefined> = process.env,
+): IntegrationDatabaseConfig | undefined {
+  return hasIntegrationEnvironment(env)
+    ? readIntegrationDatabaseConfig(env)
+    : undefined;
 }
 
 export function readIntegrationDatabaseConfig(

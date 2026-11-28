@@ -1,4 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  setSystemTime,
+} from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { ReflectMetadataProvider } from '@mikro-orm/decorators/legacy';
 import {
@@ -16,14 +23,9 @@ import { OutboxMessageEntity } from '../../src/infrastructure/persistence/mikro-
 import { MikroOrmTransactionManager } from '../../src/infrastructure/persistence/mikro-orm/mikro-orm-transaction-manager';
 import { MikroOrmInboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-inbox.repository';
 import { MikroOrmOutboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-outbox.repository';
-import {
-  hasIntegrationDatabaseEnvironment,
-  readIntegrationDatabaseConfig,
-} from './helpers/integration-database';
+import { readOptionalIntegrationDatabaseConfig } from './helpers/integration-database';
 
-const databaseConfig = hasIntegrationDatabaseEnvironment()
-  ? readIntegrationDatabaseConfig()
-  : undefined;
+const databaseConfig = readOptionalIntegrationDatabaseConfig();
 
 describe.skipIf(!databaseConfig)(
   'Inbox and Outbox PostgreSQL persistence',
@@ -74,6 +76,87 @@ describe.skipIf(!databaseConfig)(
         expect(persisted?.id).toBe(message.id);
         expect(persisted?.payloadHash).toBe(message.payloadHash);
         expect(persisted?.payload).toEqual(message.payload);
+      } finally {
+        await context.cleanup();
+      }
+    });
+
+    it('confirms Inbox processing with PostgreSQL time when the application clock is behind', async () => {
+      const context = createContext(orm);
+      const message = context.createInbox();
+      const token = randomUUID();
+      const applicationTime = new Date('2000-01-01T00:00:00.000Z');
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          const claim = await context.inboxRepository.claimProcessing(
+            message.consumerName,
+            message.messageId,
+            message.payloadHash,
+            message.payload,
+            token,
+            60_000,
+          );
+          expect(claim.kind).toBe('claimed');
+          const transaction = context.em.getTransactionContext();
+          const before = (await context.em
+            .getConnection()
+            .execute(
+              'SELECT clock_timestamp()::text AS database_time',
+              [],
+              'all',
+              transaction,
+            )) as Array<{ database_time: string }>;
+          const databaseTime = before[0]?.database_time;
+          if (!databaseTime) throw new Error('PostgreSQL clock is unavailable');
+
+          setSystemTime(applicationTime);
+          try {
+            expect(new Date().toISOString()).toBe(
+              applicationTime.toISOString(),
+            );
+            expect(
+              await context.inboxRepository.markProcessed(
+                message.consumerName,
+                message.messageId,
+                token,
+              ),
+            ).toBe(true);
+          } finally {
+            setSystemTime();
+          }
+
+          const rows = (await context.em.getConnection().execute(
+            `SELECT status, processed_at >= received_at AS respects_constraint,
+                    processed_at >= ?::timestamptz AS after_database_start,
+                    processed_at <= clock_timestamp() AS before_database_end,
+                    received_at > ?::timestamptz AS after_application_time
+             FROM inbox_messages WHERE consumer_name = ? AND message_id = ?`,
+            [
+              databaseTime,
+              applicationTime.toISOString(),
+              message.consumerName,
+              message.messageId,
+            ],
+            'all',
+            transaction,
+          )) as Array<{
+            status: string;
+            respects_constraint: boolean;
+            after_database_start: boolean;
+            before_database_end: boolean;
+            after_application_time: boolean;
+          }>;
+          expect(rows).toEqual([
+            {
+              status: 'processed',
+              respects_constraint: true,
+              after_database_start: true,
+              before_database_end: true,
+              after_application_time: true,
+            },
+          ]);
+        });
       } finally {
         await context.cleanup();
       }

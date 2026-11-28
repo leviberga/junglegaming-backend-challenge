@@ -16,18 +16,43 @@ import { MikroOrmWalletRepository } from '../../../../../src/infrastructure/pers
 
 describe('createOutboxWorkerOptions', () => {
   it('uses safe defaults and keeps the worker disabled when unspecified', () => {
-    const options = createOutboxWorkerOptions(new ConfigService({}));
+    const keys = [
+      'OUTBOX_WORKER_ENABLED',
+      'OUTBOX_WORKER_POLL_INTERVAL_MS',
+      'OUTBOX_WORKER_BATCH_SIZE',
+      'OUTBOX_WORKER_LEASE_MARGIN_PER_MESSAGE_MS',
+      'OUTBOX_WORKER_LEASE_DURATION_MS',
+      'OUTBOX_WORKER_MAX_BACKOFF_MS',
+      'OUTBOX_WORKER_SHUTDOWN_TIMEOUT_MS',
+      'SQS_EVENTS_QUEUE_URL',
+      'SQS_PUBLISH_TIMEOUT_MS',
+    ];
+    const originalValues = keys.map((key) => [key, process.env[key]] as const);
 
-    expect(options).toEqual({
-      enabled: false,
-      pollIntervalMs: 5_000,
-      batchSize: 10,
-      publishTimeoutMs: 10_000,
-      leaseMarginPerMessageMs: 5_000,
-      leaseDurationMs: 180_000,
-      maxBackoffMs: 300_000,
-      shutdownTimeoutMs: 20_000,
-    });
+    try {
+      for (const key of keys) delete process.env[key];
+
+      const options = createOutboxWorkerOptions(new ConfigService({}));
+
+      expect(options).toEqual({
+        enabled: false,
+        pollIntervalMs: 5_000,
+        batchSize: 10,
+        publishTimeoutMs: 10_000,
+        leaseMarginPerMessageMs: 5_000,
+        leaseDurationMs: 180_000,
+        maxBackoffMs: 300_000,
+        shutdownTimeoutMs: 20_000,
+      });
+    } finally {
+      for (const [key, value] of originalValues) {
+        if (value === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = value;
+        }
+      }
+    }
   });
 
   it('accepts explicit worker settings when an output queue is configured', () => {
@@ -81,7 +106,10 @@ describe('createOutboxWorkerOptions', () => {
   it('rejects an enabled worker without an event queue URL', () => {
     expect(() =>
       createOutboxWorkerOptions(
-        new ConfigService({ OUTBOX_WORKER_ENABLED: 'true' }),
+        new ConfigService({
+          OUTBOX_WORKER_ENABLED: 'true',
+          SQS_EVENTS_QUEUE_URL: '',
+        }),
       ),
     ).toThrow('SQS_EVENTS_QUEUE_URL is required');
   });

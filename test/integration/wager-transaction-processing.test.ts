@@ -27,14 +27,9 @@ import { MikroOrmWagerTransactionRepository } from '../../src/infrastructure/per
 import { MikroOrmWalletLedgerRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-wallet-ledger.repository';
 import { MikroOrmWalletRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-wallet.repository';
 import { MikroOrmOutboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-outbox.repository';
-import {
-  hasIntegrationDatabaseEnvironment,
-  readIntegrationDatabaseConfig,
-} from './helpers/integration-database';
+import { readOptionalIntegrationDatabaseConfig } from './helpers/integration-database';
 
-const databaseConfig = hasIntegrationDatabaseEnvironment()
-  ? readIntegrationDatabaseConfig()
-  : undefined;
+const databaseConfig = readOptionalIntegrationDatabaseConfig();
 
 describe.skipIf(!databaseConfig)(
   'ProcessWagerTransactionUseCase PostgreSQL integration',

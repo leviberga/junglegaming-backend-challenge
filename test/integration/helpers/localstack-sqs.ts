@@ -7,6 +7,10 @@ import {
 } from '@aws-sdk/client-sqs';
 import { randomUUID } from 'node:crypto';
 
+import {
+  readOptionalIntegrationDatabaseConfig,
+  type IntegrationDatabaseConfig,
+} from './integration-database';
 import { withCleanupPreservingError } from './with-cleanup-preserving-error';
 
 const QUEUE_OPERATION_TIMEOUT_MS = 5_000;
@@ -22,6 +26,17 @@ export interface TemporaryFifoQueue {
   client: SQSClient;
   queueUrl: string;
   receiveMessage(timeoutMs: number): Promise<string>;
+}
+
+export function readOptionalSqsIntegrationConfig(
+  env: Record<string, string | undefined> = process.env,
+):
+  | { database: IntegrationDatabaseConfig; sqs: LocalStackSqsConfig }
+  | undefined {
+  const database = readOptionalIntegrationDatabaseConfig(env);
+  if (!database) return undefined;
+
+  return { database, sqs: getLocalStackSqsConfig(env) };
 }
 
 export function getLocalStackSqsConfig(
@@ -200,6 +215,7 @@ function validateQueueUrl(
   }
 
   let parsedUrl: URL;
+
   try {
     parsedUrl = new URL(queueUrl);
   } catch (error) {
@@ -208,13 +224,22 @@ function validateQueueUrl(
     });
   }
 
-  if (
-    !['http:', 'https:'].includes(parsedUrl.protocol) ||
-    !isLocalHostname(parsedUrl.hostname) ||
-    !parsedUrl.pathname.endsWith(`/${queueName}`)
-  ) {
+  const validProtocol = ['http:', 'https:'].includes(parsedUrl.protocol);
+  const validHostname = isLocalHostname(parsedUrl.hostname);
+  const validPath = parsedUrl.pathname.endsWith(`/${queueName}`);
+
+  if (!validProtocol || !validHostname || !validPath) {
     throw new Error(
-      `LocalStack returned a non-local or unexpected queue URL for ${queueName}`,
+      [
+        `LocalStack returned an unexpected queue URL for ${queueName}.`,
+        `Protocol: ${parsedUrl.protocol}`,
+        `Hostname: ${parsedUrl.hostname}`,
+        `Port: ${parsedUrl.port || '(default)'}`,
+        `Path: ${parsedUrl.pathname}`,
+        `Protocol valid: ${validProtocol}`,
+        `Hostname valid: ${validHostname}`,
+        `Path valid: ${validPath}`,
+      ].join(' '),
     );
   }
 
@@ -243,9 +268,11 @@ function assertLocalEndpoint(endpoint: string): void {
 
 function isLocalHostname(hostname: string): boolean {
   const normalized = hostname.toLowerCase();
+
   return (
     [
       'localhost',
+      'localhost.localstack.cloud',
       '127.0.0.1',
       '::1',
       'localstack',
