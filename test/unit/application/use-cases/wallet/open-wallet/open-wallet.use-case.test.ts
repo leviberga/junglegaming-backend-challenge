@@ -157,6 +157,15 @@ function createHarness(options: HarnessOptions = {}) {
     async findDueUnpublished() {
       return [];
     },
+    async claimDue() {
+      return [];
+    },
+    async markPublished() {
+      return false;
+    },
+    async scheduleRetry() {
+      return false;
+    },
     async save(message) {
       if (!pendingWrites) {
         throw new Error('Outbox save must run inside a transaction');

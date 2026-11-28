@@ -1,7 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { ReflectMetadataProvider } from '@mikro-orm/decorators/legacy';
-import { MikroORM, PostgreSqlDriver } from '@mikro-orm/postgresql';
+import {
+  EntityManager,
+  MikroORM,
+  PostgreSqlDriver,
+} from '@mikro-orm/postgresql';
 
 import { InboxMessage } from '../../src/domain/messaging/inbox-message';
 import type { ReceiveInboxMessageProps } from '../../src/domain/messaging/inbox-message.props';
@@ -167,6 +171,44 @@ describe.skipIf(!databaseConfigured)(
       }
     });
 
+    it('does not allow save to overwrite an existing Outbox row', async () => {
+      const context = createContext(orm);
+      const original = context.createOutbox();
+      const attemptedOverwrite = context.createOutbox({
+        id: original.id,
+        eventId: `event-${randomUUID()}`,
+        payload: { changed: true },
+      });
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          await context.outboxRepository.save(original);
+          await context.transactionManager.flush();
+        });
+
+        const duplicateIdError = await captureRejection(
+          context.transactionManager.runInTransaction(async () => {
+            await context.outboxRepository.save(attemptedOverwrite);
+            await context.transactionManager.flush();
+          }),
+        );
+        expect(duplicateIdError).toBeInstanceOf(Error);
+
+        const persisted = await context.transactionManager.runInTransaction(
+          () => context.outboxRepository.findByEventId(original.eventId),
+        );
+        expect(persisted?.id).toBe(original.id);
+        expect(persisted?.payload).toEqual(original.payload);
+        expect(
+          await context.outboxRepository.findByEventId(
+            attemptedOverwrite.eventId,
+          ),
+        ).toBeNull();
+      } finally {
+        await context.cleanup();
+      }
+    });
+
     it('queries due unpublished events and excludes active leases and future retries', async () => {
       const context = createContext(orm);
       const now = new Date('2026-03-01T10:00:00.000Z');
@@ -224,6 +266,373 @@ describe.skipIf(!databaseConfigured)(
         expect(eventIds).not.toContain(futureRetry.eventId);
         expect(eventIds).not.toContain(published.eventId);
       } finally {
+        await context.cleanup();
+      }
+    });
+
+    it('claims due events using database time and excludes an active lease', async () => {
+      const context = createContext(orm);
+      const createdAt = new Date('2000-03-01T10:00:00.000Z');
+      const message = context.createOutbox({ createdAt });
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          await context.outboxRepository.save(message);
+          await context.transactionManager.flush();
+        });
+
+        const beforeClaim = await getDatabaseTime(context.em);
+        const [claimed] = await context.outboxRepository.claimDue(10, 60_000);
+        const afterClaim = await getDatabaseTime(context.em);
+        const subsequentClaim = await context.outboxRepository.claimDue(
+          10,
+          60_000,
+        );
+
+        expect(claimed?.eventId).toBe(message.eventId);
+        expect(claimed?.leaseToken).toMatch(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+        );
+        expect(claimed?.leaseUntil?.getTime()).toBeGreaterThanOrEqual(
+          beforeClaim.getTime() + 60_000,
+        );
+        expect(claimed?.leaseUntil?.getTime()).toBeLessThanOrEqual(
+          afterClaim.getTime() + 60_000,
+        );
+        expect(subsequentClaim).toEqual([]);
+      } finally {
+        await context.cleanup();
+      }
+    });
+
+    it('skips a row locked by another transaction and claims a different due row', async () => {
+      const holderContext = createContext(orm);
+      const claimContext = createContext(orm);
+      const lockedMessage = holderContext.createOutbox({
+        createdAt: new Date('2000-03-01T10:00:00.000Z'),
+      });
+      const availableMessage = holderContext.createOutbox({
+        createdAt: new Date('2000-03-01T10:01:00.000Z'),
+      });
+      let signalLockAcquired!: () => void;
+      const lockAcquired = new Promise<void>((resolve) => {
+        signalLockAcquired = resolve;
+      });
+      let releaseLock!: () => void;
+      const lockRelease = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let holdingTransaction: Promise<void> | undefined;
+      let claimPromise: Promise<OutboxMessage[]> | undefined;
+      let holderBackendPid: number | undefined;
+
+      try {
+        expect(holderContext.em).not.toBe(claimContext.em);
+        await holderContext.transactionManager.runInTransaction(async () => {
+          await holderContext.outboxRepository.save(lockedMessage);
+          await holderContext.outboxRepository.save(availableMessage);
+          await holderContext.transactionManager.flush();
+        });
+
+        holdingTransaction = holderContext.em.transactional(
+          async (transactionalEm) => {
+            const transaction = transactionalEm.getTransactionContext();
+            if (!transaction) {
+              throw new Error('Test row lock requires a transaction');
+            }
+
+            const lockRows = (await transactionalEm.getConnection().execute(
+              `SELECT id, pg_backend_pid() AS backend_pid
+                 FROM outbox_messages
+                 WHERE id = ?
+                 FOR UPDATE`,
+              [lockedMessage.id],
+              'all',
+              transaction,
+            )) as Array<{ backend_pid: number }>;
+            holderBackendPid = lockRows[0]?.backend_pid;
+            if (!holderBackendPid) {
+              throw new Error('Test failed to acquire the expected row lock');
+            }
+            signalLockAcquired();
+            await lockRelease;
+          },
+          { clear: true },
+        );
+        await Promise.race([
+          lockAcquired,
+          holdingTransaction.then(() => {
+            throw new Error('Row-lock transaction ended before signaling');
+          }),
+        ]);
+
+        claimPromise = claimContext.outboxRepository.claimDue(1, 60_000);
+        const [claimed] = await withTimeout(
+          claimPromise,
+          5_000,
+          'claimDue blocked on a row locked by another transaction',
+        );
+
+        expect(claimed?.id).toBe(availableMessage.id);
+        const backendRows = (await claimContext.em
+          .getConnection()
+          .execute('SELECT pg_backend_pid() AS backend_pid')) as Array<{
+          backend_pid: number;
+        }>;
+        expect(backendRows[0]?.backend_pid).not.toBe(holderBackendPid);
+        const lockedRows = (await claimContext.em
+          .getConnection()
+          .execute('SELECT lease_token FROM outbox_messages WHERE id = ?', [
+            lockedMessage.id,
+          ])) as Array<{ lease_token: string | null }>;
+        expect(lockedRows[0]?.lease_token).toBeNull();
+      } finally {
+        releaseLock();
+        try {
+          await holdingTransaction;
+          await claimPromise?.catch(() => undefined);
+        } finally {
+          await Promise.all([holderContext.cleanup(), claimContext.cleanup()]);
+        }
+      }
+    });
+
+    it('reclaims an expired lease with a new token', async () => {
+      const context = createContext(orm);
+      const leaseDurationMs = 60_000;
+      const message = context.createOutbox({
+        createdAt: new Date('2000-03-01T10:00:00.000Z'),
+      });
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          await context.outboxRepository.save(message);
+          await context.transactionManager.flush();
+        });
+
+        const [firstClaim] = await context.outboxRepository.claimDue(
+          1,
+          leaseDurationMs,
+        );
+        await context.em.getConnection().execute(
+          `UPDATE outbox_messages
+           SET lease_until = clock_timestamp() - interval '1 second'
+           WHERE id = ?`,
+          [message.id],
+        );
+        const [reclaimed] = await context.outboxRepository.claimDue(
+          1,
+          leaseDurationMs,
+        );
+
+        expect(reclaimed?.id).toBe(message.id);
+        expect(reclaimed?.leaseToken).not.toBe(firstClaim?.leaseToken);
+        expect(reclaimed?.leaseUntil?.getTime()).toBeGreaterThan(
+          firstClaim!.leaseUntil!.getTime(),
+        );
+      } finally {
+        await context.cleanup();
+      }
+    });
+
+    it('rejects stale lease tokens for publication and retry', async () => {
+      const context = createContext(orm);
+      const leaseDurationMs = 60_000;
+      const message = context.createOutbox({
+        createdAt: new Date('2000-03-01T10:00:00.000Z'),
+      });
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          await context.outboxRepository.save(message);
+          await context.transactionManager.flush();
+        });
+
+        const [firstClaim] = await context.outboxRepository.claimDue(
+          1,
+          leaseDurationMs,
+        );
+        await context.em.getConnection().execute(
+          `UPDATE outbox_messages
+           SET lease_until = clock_timestamp() - interval '1 second'
+           WHERE id = ?`,
+          [message.id],
+        );
+        const [currentClaim] = await context.outboxRepository.claimDue(
+          1,
+          leaseDurationMs,
+        );
+
+        expect(
+          await context.outboxRepository.markPublished(
+            message.id,
+            firstClaim!.leaseToken!,
+            await getDatabaseTime(context.em),
+          ),
+        ).toBe(false);
+        expect(
+          await context.outboxRepository.scheduleRetry(
+            message.id,
+            firstClaim!.leaseToken!,
+            await getDatabaseTime(context.em),
+            'stale publisher failure',
+            5_000,
+          ),
+        ).toBe(false);
+
+        const persisted = await context.transactionManager.runInTransaction(
+          () => context.outboxRepository.findByEventId(message.eventId),
+        );
+        expect(persisted?.leaseToken).toBe(currentClaim?.leaseToken);
+        expect(persisted?.attempts).toBe(0);
+        expect(persisted?.publishedAt).toBeUndefined();
+      } finally {
+        await context.cleanup();
+      }
+    });
+
+    it('persists retry attempts and backoff before making the event due again', async () => {
+      const context = createContext(orm);
+      const message = context.createOutbox({
+        createdAt: new Date('2000-03-01T10:00:00.000Z'),
+      });
+      const maxBackoffMs = 5_000;
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          await context.outboxRepository.save(message);
+          await context.transactionManager.flush();
+        });
+
+        const [claim] = await context.outboxRepository.claimDue(1, 60_000);
+        const retryAt = await getDatabaseTime(context.em);
+        expect(
+          await context.outboxRepository.scheduleRetry(
+            message.id,
+            claim!.leaseToken!,
+            retryAt,
+            'temporary broker failure',
+            maxBackoffMs,
+          ),
+        ).toBe(true);
+
+        const scheduledRetryAt = new Date(retryAt.getTime() + 1_000);
+        const persisted = await context.transactionManager.runInTransaction(
+          () => context.outboxRepository.findByEventId(message.eventId),
+        );
+        expect(persisted?.attempts).toBe(1);
+        expect(persisted?.nextAttemptAt).toEqual(scheduledRetryAt);
+        expect(persisted?.lastError).toBe('temporary broker failure');
+        expect(persisted?.leaseToken).toBeUndefined();
+        expect(
+          await context.outboxRepository.findDueUnpublished(
+            new Date(scheduledRetryAt.getTime() - 1),
+            1,
+          ),
+        ).toEqual([]);
+
+        await context.em.getConnection().execute(
+          `UPDATE outbox_messages
+           SET next_attempt_at = clock_timestamp() - interval '1 second'
+           WHERE id = ?`,
+          [message.id],
+        );
+
+        const [retryClaim] = await context.outboxRepository.claimDue(1, 60_000);
+        expect(retryClaim?.id).toBe(message.id);
+        expect(retryClaim?.attempts).toBe(1);
+        expect(retryClaim?.lastError).toBe('temporary broker failure');
+      } finally {
+        await context.cleanup();
+      }
+    });
+
+    it('never claims a published event', async () => {
+      const context = createContext(orm);
+      const message = context.createOutbox({
+        createdAt: new Date('2000-03-01T10:00:00.000Z'),
+      });
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          await context.outboxRepository.save(message);
+          await context.transactionManager.flush();
+        });
+
+        const [claim] = await context.outboxRepository.claimDue(1, 60_000);
+        expect(
+          await context.outboxRepository.markPublished(
+            message.id,
+            claim!.leaseToken!,
+            await getDatabaseTime(context.em),
+          ),
+        ).toBe(true);
+        expect(
+          await context.outboxRepository.markPublished(
+            message.id,
+            claim!.leaseToken!,
+            await getDatabaseTime(context.em),
+          ),
+        ).toBe(false);
+
+        expect(await context.outboxRepository.claimDue(1, 60_000)).toEqual([]);
+      } finally {
+        await context.cleanup();
+      }
+    });
+
+    it('rolls back a claim when PostgreSQL fails while updating the lease', async () => {
+      const context = createContext(orm);
+      const message = context.createOutbox({
+        createdAt: new Date('2000-03-01T10:00:00.000Z'),
+      });
+      const suffix = randomUUID().replaceAll('-', '');
+      const functionName = `fail_outbox_claim_${suffix}`;
+      const triggerName = `fail_outbox_claim_${suffix}`;
+      let triggerCreated = false;
+
+      try {
+        await context.transactionManager.runInTransaction(async () => {
+          await context.outboxRepository.save(message);
+          await context.transactionManager.flush();
+        });
+
+        await context.em.getConnection().execute(
+          `CREATE FUNCTION "${functionName}"() RETURNS trigger
+           LANGUAGE plpgsql AS $$
+           BEGIN
+             RAISE EXCEPTION 'forced outbox claim failure';
+           END;
+           $$`,
+        );
+        await context.em.getConnection().execute(
+          `CREATE TRIGGER "${triggerName}"
+           AFTER UPDATE OF lease_token ON outbox_messages
+           FOR EACH ROW EXECUTE FUNCTION "${functionName}"()`,
+        );
+        triggerCreated = true;
+
+        const claimError = await captureRejection(
+          context.outboxRepository.claimDue(1, 60_000),
+        );
+        expect(claimError).toBeInstanceOf(Error);
+
+        const persisted = await context.transactionManager.runInTransaction(
+          () => context.outboxRepository.findByEventId(message.eventId),
+        );
+        expect(persisted?.leaseToken).toBeUndefined();
+        expect(persisted?.leaseUntil).toBeUndefined();
+      } finally {
+        if (triggerCreated) {
+          await context.em
+            .getConnection()
+            .execute(
+              `DROP TRIGGER IF EXISTS "${triggerName}" ON outbox_messages`,
+            );
+        }
+        await context.em
+          .getConnection()
+          .execute(`DROP FUNCTION IF EXISTS "${functionName}"()`);
         await context.cleanup();
       }
     });
@@ -375,4 +784,44 @@ async function captureRejection(operation: Promise<unknown>): Promise<unknown> {
   }
 
   throw new Error('Expected operation to reject');
+}
+
+async function getDatabaseTime(em: EntityManager): Promise<Date> {
+  const rows = (await em
+    .getConnection()
+    .execute('SELECT clock_timestamp() AS database_time')) as Array<{
+    database_time: Date | string;
+  }>;
+  const rawDatabaseTime = rows[0]?.database_time;
+  const databaseTime =
+    rawDatabaseTime instanceof Date
+      ? rawDatabaseTime
+      : new Date(rawDatabaseTime ?? Number.NaN);
+
+  if (Number.isNaN(databaseTime.getTime())) {
+    throw new Error('PostgreSQL returned an invalid database timestamp');
+  }
+
+  return databaseTime;
+}
+
+async function withTimeout<T>(
+  operation: Promise<T>,
+  timeoutMs: number,
+  message: string,
+): Promise<T> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<T>((_, reject) => {
+        timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timeout) {
+      clearTimeout(timeout);
+    }
+  }
 }

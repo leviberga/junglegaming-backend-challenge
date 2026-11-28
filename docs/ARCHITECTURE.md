@@ -436,11 +436,12 @@ Os modelos `InboxMessage` e `OutboxMessage` e seus repositórios são independen
 
 - **Inbox:** a identidade persistida é única por `(consumerName, messageId)`. Cada registro mantém o hash SHA-256 em hexadecimal minúsculo, o payload original em JSONB, o recebimento e, quando aplicável, o processamento. Ao encontrar a identidade existente, o consumidor precisa comparar o hash: payload diferente é conflito, não replay válido. A constraint única também resolve corridas entre instâncias.
 - **Outbox:** `eventId` é único; tipo/versão, aggregate, payload JSONB, correlation/causation, datas, tentativas, próxima tentativa, publicação, lease e último erro são persistidos. Checks protegem versão, tentativas, formato do payload e consistência do lease. Um índice parcial cobre mensagens não publicadas para consulta por vencimento.
-- `findDueUnpublished` é uma consulta, não uma reivindicação: não bloqueia linhas nem atribui lease. Não deve ser usada por publishers concorrentes para publicar diretamente. O claim atômico com `FOR UPDATE SKIP LOCKED` e atualização de lease pertence à etapa futura.
+- `OutboxRepository.save` é somente inserção: IDs existentes falham pela constraint, sem sobrescrever lease ou estado de publicação. Alterações em mensagens reivindicadas usam exclusivamente transições condicionais pelo token atual.
+- `findDueUnpublished` permanece disponível como consulta, mas não reivindica linhas nem atribui lease. Publishers concorrentes devem usar o claim transacional, que seleciona mensagens vencidas com `FOR UPDATE SKIP LOCKED` e persiste leases UUID antes de retornar.
 - Valores monetários em payloads de integração devem usar `MoneyProps` (`amount` decimal como string e `currency`), nunca `number`.
 - As gravações dos repositórios participam da mesma transação PostgreSQL quando chamadas pelo mesmo `EntityManager` dentro de `TransactionManager.runInTransaction()`. A2.1 fornece essa persistência compartilhada, mas ainda não altera o caso de uso financeiro A1 nem grava eventos financeiros.
 
-Esta etapa não inclui publisher, polling, worker, consumer SQS, retries automáticos, DLQ ou claim concorrente. A publicação somente será adicionada quando o claim puder proteger publishers concorrentes e garantir recuperação por lease.
+O escopo de A2.1 não incluía publisher, polling, worker, consumer SQS, retries automáticos, DLQ ou claim concorrente; o claim concorrente e as transições de lease/retry foram adicionados em A2.3.1. A publicação externa continua fora do escopo atual e só deve ocorrer após a reivindicação persistida, fora da transação do claim.
 
 #### Eventos financeiros e Transactional Outbox — A2.2
 
@@ -464,6 +465,14 @@ Todos os caminhos descarregam (`flush`) as gravações financeiras antes da prim
 `EventContext` é recebido pelos casos de uso quando o chamador possui contexto de requisição; se omitido, `createEventContext` gera um `correlationId` UUID no limite do caso de uso. Adaptadores futuros devem encaminhar o correlation ID de entrada quando existente e podem fornecer o identificador da mensagem/ comando como `causationId`. Nenhum dos dois campos é derivado de `idempotencyKey` ou de referência financeira.
 
 Os eventos não publicam diretamente no SQS. A entrega e o claim concorrente continuam fora desta etapa.
+
+#### Claim, lease e retry da Outbox — A2.3.1
+
+`MikroOrmOutboxRepository.claimDue` reivindica mensagens vencidas e não publicadas em uma transação PostgreSQL curta. O `clock_timestamp()` do banco determina tanto a elegibilidade quanto o início do lease, evitando decisões dependentes do relógio das instâncias. O lock `FOR UPDATE SKIP LOCKED` evita que instâncias concorrentes selecionem as mesmas linhas; cada mensagem recebe um token UUID próprio e um prazo de lease antes do commit. A publicação externa deve acontecer somente depois que esse método retornar, portanto fora da transação do claim.
+
+As transições de domínio para claim, publicação e retry são explícitas. As operações de publicação e falha só persistem quando o `leaseToken` ainda corresponde à reivindicação atual, usando atualização condicional no banco para impedir que um publisher obsoleto sobrescreva o dono atual. Uma lease expirada torna a mensagem reivindicável novamente; mensagens publicadas permanecem excluídas do claim.
+
+Falhas incrementam `attempts`, armazenam `last_error`, liberam o lease e calculam `next_attempt_at` com backoff exponencial iniciado em 1 segundo e limitado pelo máximo informado na operação. O contador satura em `2_147_483_647`, limite do tipo PostgreSQL `integer`, sem interromper os retries; `last_error` é truncado com segurança a 4.096 code points. Não há limite de tentativas nesta etapa. O estado, índice e constraints de lease existentes são suficientes; nenhuma migration é necessária. Esta etapa não inclui SQS, worker, polling ou scheduler.
 
 ### SQS e workers
 

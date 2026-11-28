@@ -5,6 +5,9 @@ import type { OutboxMessageProps } from './outbox-message.props';
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const RETRY_BASE_DELAY_MS = 1_000;
+const MAX_POSTGRES_INTEGER = 2_147_483_647;
+const MAX_LAST_ERROR_LENGTH = 4_096;
 
 export class OutboxMessage {
   private readonly occurredTimestamp: number;
@@ -35,7 +38,10 @@ export class OutboxMessage {
     this.publicationTimestamp = props.publishedAt?.getTime();
     this.leaseTokenValue = props.leaseToken;
     this.leaseTimestamp = props.leaseUntil?.getTime();
-    this.lastErrorValue = props.lastError;
+    this.lastErrorValue =
+      props.lastError === undefined
+        ? undefined
+        : truncateLastError(props.lastError);
   }
 
   readonly id: string;
@@ -68,8 +74,31 @@ export class OutboxMessage {
     return message;
   }
 
-  markPublished(at: Date): void {
+  claim(leaseToken: string, leaseUntil: Date, at: Date): void {
+    assertValidDate(at, 'claim');
+    assertValidDate(leaseUntil, 'lease expiration');
+
+    if (!UUID_PATTERN.test(leaseToken)) {
+      throw new OutboxMessageError('Outbox lease token must be a UUID');
+    }
+
+    if (!this.isDue(at)) {
+      throw new OutboxMessageError('Outbox message is not due for claim');
+    }
+
+    if (leaseUntil.getTime() <= at.getTime()) {
+      throw new OutboxMessageError(
+        'Outbox lease expiration must follow the claim date',
+      );
+    }
+
+    this.leaseTokenValue = leaseToken;
+    this.leaseTimestamp = leaseUntil.getTime();
+  }
+
+  markPublished(at: Date, leaseToken: string): void {
     assertValidDate(at, 'published');
+    this.assertCurrentLease(leaseToken);
 
     if (this.publicationTimestamp !== undefined) {
       throw new OutboxMessageError('Outbox message has already been published');
@@ -82,6 +111,51 @@ export class OutboxMessage {
     }
 
     this.publicationTimestamp = at.getTime();
+    this.leaseTokenValue = undefined;
+    this.leaseTimestamp = undefined;
+  }
+
+  scheduleRetry(
+    at: Date,
+    leaseToken: string,
+    error: string,
+    maxBackoffMs: number,
+  ): void {
+    assertValidDate(at, 'retry');
+    this.assertCurrentLease(leaseToken);
+
+    if (this.publicationTimestamp !== undefined) {
+      throw new OutboxMessageError(
+        'Published outbox messages cannot be retried',
+      );
+    }
+
+    if (at.getTime() < this.createdTimestamp) {
+      throw new OutboxMessageError('Outbox retry date cannot precede creation');
+    }
+
+    assertNonEmptyIdentifier(error, 'Outbox last error');
+
+    if (!Number.isSafeInteger(maxBackoffMs) || maxBackoffMs < 1) {
+      throw new OutboxMessageError(
+        'Outbox maximum retry backoff must be a positive safe integer',
+      );
+    }
+
+    const nextAttemptCount = Math.min(
+      this.attemptCount + 1,
+      MAX_POSTGRES_INTEGER,
+    );
+    const delay = Math.min(
+      RETRY_BASE_DELAY_MS * 2 ** (nextAttemptCount - 1),
+      maxBackoffMs,
+    );
+    const nextAttemptTimestamp = at.getTime() + delay;
+    assertValidDate(new Date(nextAttemptTimestamp), 'next-attempt');
+
+    this.attemptCount = nextAttemptCount;
+    this.nextAttemptTimestamp = nextAttemptTimestamp;
+    this.lastErrorValue = truncateLastError(error);
     this.leaseTokenValue = undefined;
     this.leaseTimestamp = undefined;
   }
@@ -149,9 +223,13 @@ export class OutboxMessage {
       );
     }
 
-    if (!Number.isInteger(this.attemptCount) || this.attemptCount < 0) {
+    if (
+      !Number.isInteger(this.attemptCount) ||
+      this.attemptCount < 0 ||
+      this.attemptCount > MAX_POSTGRES_INTEGER
+    ) {
       throw new OutboxMessageError(
-        'Outbox attempts must be a non-negative integer',
+        'Outbox attempts must be a non-negative PostgreSQL integer',
       );
     }
 
@@ -200,6 +278,18 @@ export class OutboxMessage {
       assertVarcharIdentifier(this.causationId, 'Outbox causationId');
     }
   }
+
+  private assertCurrentLease(leaseToken: string): void {
+    if (
+      typeof leaseToken !== 'string' ||
+      !UUID_PATTERN.test(leaseToken) ||
+      leaseToken !== this.leaseTokenValue
+    ) {
+      throw new OutboxMessageError(
+        'Outbox lease token does not match the current claim',
+      );
+    }
+  }
 }
 
 function assertNonEmptyIdentifier(value: string, field: string): void {
@@ -220,4 +310,20 @@ function assertValidDate(value: Date, field: string): void {
   if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
     throw new OutboxMessageError(`Outbox ${field} date is invalid`);
   }
+}
+
+function truncateLastError(error: string): string {
+  let truncated = '';
+  let length = 0;
+
+  for (const character of error) {
+    if (length === MAX_LAST_ERROR_LENGTH) {
+      break;
+    }
+
+    truncated += character;
+    length += 1;
+  }
+
+  return truncated;
 }

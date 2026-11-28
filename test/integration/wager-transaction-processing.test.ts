@@ -617,6 +617,18 @@ describe.skipIf(!databaseConfigured)(
           context.outboxRepository.findByEventId(eventId),
         findDueUnpublished: (at, limit) =>
           context.outboxRepository.findDueUnpublished(at, limit),
+        claimDue: (limit, leaseDurationMs) =>
+          context.outboxRepository.claimDue(limit, leaseDurationMs),
+        markPublished: (id, leaseToken, at) =>
+          context.outboxRepository.markPublished(id, leaseToken, at),
+        scheduleRetry: (id, leaseToken, at, error, maxBackoffMs) =>
+          context.outboxRepository.scheduleRetry(
+            id,
+            leaseToken,
+            at,
+            error,
+            maxBackoffMs,
+          ),
         async save(message) {
           await context.outboxRepository.save(message);
           await context.transactionManager.flush();
@@ -666,6 +678,18 @@ describe.skipIf(!databaseConfigured)(
           context.outboxRepository.findByEventId(eventId),
         findDueUnpublished: (at, limit) =>
           context.outboxRepository.findDueUnpublished(at, limit),
+        claimDue: (limit, leaseDurationMs) =>
+          context.outboxRepository.claimDue(limit, leaseDurationMs),
+        markPublished: (id, leaseToken, at) =>
+          context.outboxRepository.markPublished(id, leaseToken, at),
+        scheduleRetry: (id, leaseToken, at, error, maxBackoffMs) =>
+          context.outboxRepository.scheduleRetry(
+            id,
+            leaseToken,
+            at,
+            error,
+            maxBackoffMs,
+          ),
         async save(message) {
           saveAttempts += 1;
           if (saveAttempts === 2) {
