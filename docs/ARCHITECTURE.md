@@ -587,9 +587,28 @@ Os testes do ledger cobrem:
 
 Os testes PostgreSQL de A1 validam o lock concorrente com duas apostas disputando saldo, replay idempotente concorrente, recuperação de conflito de unicidade após rollback e rollback integral quando a gravação do ledger falha depois do flush da wallet e da transação. A2.2 também valida persistência atômica de eventos Outbox em operações financeiras e `OPENING`, ausência de eventos para abertura com saldo zero, conflitos concorrentes de idempotência em `LOSS`, referências pendentes e rejeições, rollback após falha do primeiro ou segundo evento e um único conjunto de eventos para requisições idempotentes concorrentes.
 
+#### Integração Outbox Publisher — A2.3.4 (primeiro cenário)
+
+`bun run test:integration` executa um preflight obrigatório antes dos testes. Ele exige PostgreSQL e LocalStack locais, credenciais explícitas de desenvolvimento para o SQS, região e `INTEGRATION_DB_NAME` dedicado. O nome do banco de integração deve terminar em `_test` e ser diferente de `DB_NAME` e `POSTGRES_DB`; o preflight recusa hosts PostgreSQL não locais. Os testes PostgreSQL reutilizam a mesma validação antes de abrir conexão, inclusive quando executados diretamente por `bun test`; uma configuração parcial ou insegura falha antes da conexão. Sem qualquer variável de banco, esses testes podem ser ignorados na execução geral, mas `test:integration` falha no preflight em vez de aceitar skips. Se o banco ainda não existir, o preflight cria somente esse banco de teste e aplica as migrations existentes. Criações concorrentes toleram apenas o erro PostgreSQL `42P04` ou a violação específica `23505` da constraint `pg_database_datname_index` (banco criado pela outra execução); outros erros são propagados.
+
+A checagem de host reduz erros de configuração comuns, mas não consegue identificar um túnel SSH ou encaminhamento de porta que apresente um servidor remoto como `localhost`. Confirme que `DB_HOST` e `DB_PORT` apontam para a instância local esperada antes de executar os testes.
+
+Para configurar um checkout existente, preserve o `.env` e acrescente `INTEGRATION_DB_NAME=wagering_test`. Mantenha as variáveis PostgreSQL existentes (`DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `POSTGRES_DB`) e, se ainda não estiverem definidas, acrescente `SQS_ENDPOINT_URL=http://localhost:4566`, `AWS_DEFAULT_REGION=us-east-1`, `AWS_ACCESS_KEY_ID=test` e `AWS_SECRET_ACCESS_KEY=test`. O endpoint e as credenciais `test` são somente para o LocalStack local; não use essas credenciais na AWS.
+
+```powershell
+docker compose up -d postgres localstack
+docker compose ps
+bun run test/integration/preflight.ts
+bun run test:integration
+```
+
+O preflight confirma conectividade PostgreSQL, aplica migrations no banco dedicado e consulta o serviço SQS do LocalStack. A resolução da região é igual no preflight e nos testes: usa `AWS_REGION` quando preenchida e, caso contrário, `AWS_DEFAULT_REGION`. Como o preflight valida todas as configurações necessárias antes de iniciar a suíte, `test:integration` não pode concluir com sucesso por um skip do teste end-to-end. O próprio teste cria e consulta sua fila FIFO temporária com `CreateQueue` e `GetQueueUrl`, sem depender da fila compartilhada `wager-events.fifo`. O cenário end-to-end em `test/integration/outbox-publisher.test.ts` persiste um envelope real `WalletBalanceChanged` no PostgreSQL, confirma o commit antes de executar `OutboxPublisherWorker.runOnce()` e usa `MikroOrmOutboxRepository`, `SqsIntegrationEventPublisher` e AWS SDK reais. O teste recebe e compara o envelope JSON completo, lê diretamente `published_at`, lease e metadados no PostgreSQL e confirma que um segundo ciclo não reivindica a mensagem já publicada.
+
+Cada execução cria uma fila FIFO temporária com UUID e `ContentBasedDeduplication=false`, busca sua URL com `GetQueueUrl` e a exclui no cleanup; não usa `PurgeQueue` nem a fila compartilhada para isolar o teste. Se a resposta de criação se perder, o cleanup tenta resolver a fila pelo nome. Erros de cleanup são registrados; quando o teste já falhou, o erro original é preservado, e, sem falha anterior, o cleanup falho também falha o teste. O teste remove somente a linha Outbox criada por seu `eventId`. Os testes de integração PostgreSQL usam a configuração validada de `INTEGRATION_DB_NAME`, sem fallback para `DB_NAME`.
+
 ### Testes de concorrência e idempotência
 
-Os testes unitários de A1 cobrem as regras de débito/crédito, `LOSS`, referências, reversões, snapshot, conflitos de payload, normalização monetária, códigos de rejeição e rollback simulado. Os cenários com várias conexões são exercitados pelos testes PostgreSQL de integração; testes de SQS e redelivery permanecem para uma etapa posterior.
+Os testes unitários de A1 cobrem as regras de débito/crédito, `LOSS`, referências, reversões, snapshot, conflitos de payload, normalização monetária, códigos de rejeição e rollback simulado. Os cenários com várias conexões são exercitados pelos testes PostgreSQL de integração. A integração Outbox → SQS real cobre inicialmente apenas o caminho feliz; retry, falha após aceitação, recuperação após reinício e concorrência entre múltiplas instâncias permanecem para as próximas partes da A2.3.4.
 
 ### Testes do módulo Health
 
@@ -601,7 +620,7 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 
 ### Estado atual da suíte
 
-A suíte completa possui **273 testes passando e nenhum teste falhando**.
+A suíte completa possui **274 testes passando e nenhum teste falhando** quando a infraestrutura de integração está configurada.
 
 ## 9. Estado atual do desenvolvimento
 
@@ -678,7 +697,7 @@ A suíte completa possui **273 testes passando e nenhum teste falhando**.
 
 - API HTTP e mapeamento consistente de erros para respostas.
 - Worker e retries de transações `PENDING_REFERENCE`.
-- Testes end-to-end PostgreSQL + LocalStack do fluxo Outbox/SQS (A2.3.4).
+- Cenários restantes de A2.3.4: concorrência entre publishers, retries, falha após aceitação e recuperação após reinicialização.
 - DLQ e política de retentativas de mensagens.
 - Reconciliação e consultas.
 - Observabilidade.

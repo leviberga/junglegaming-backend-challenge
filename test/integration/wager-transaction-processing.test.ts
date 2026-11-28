@@ -27,28 +27,32 @@ import { MikroOrmWagerTransactionRepository } from '../../src/infrastructure/per
 import { MikroOrmWalletLedgerRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-wallet-ledger.repository';
 import { MikroOrmWalletRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-wallet.repository';
 import { MikroOrmOutboxRepository } from '../../src/infrastructure/persistence/mikro-orm/repositories/mikro-orm-outbox.repository';
+import {
+  hasIntegrationDatabaseEnvironment,
+  readIntegrationDatabaseConfig,
+} from './helpers/integration-database';
 
-const databaseConfigured = [
-  process.env.DB_HOST,
-  process.env.DB_PORT,
-  process.env.DB_NAME,
-  process.env.DB_USER,
-  process.env.DB_PASSWORD,
-].every(Boolean);
+const databaseConfig = hasIntegrationDatabaseEnvironment()
+  ? readIntegrationDatabaseConfig()
+  : undefined;
 
-describe.skipIf(!databaseConfigured)(
+describe.skipIf(!databaseConfig)(
   'ProcessWagerTransactionUseCase PostgreSQL integration',
   () => {
     let orm: MikroORM;
 
     beforeAll(async () => {
+      if (!databaseConfig) {
+        throw new Error('Integration database configuration is required');
+      }
+
       orm = await MikroORM.init({
         driver: PostgreSqlDriver,
-        host: process.env.DB_HOST,
-        port: Number(process.env.DB_PORT),
-        dbName: process.env.DB_NAME,
-        user: process.env.DB_USER,
-        password: process.env.DB_PASSWORD,
+        host: databaseConfig.host,
+        port: databaseConfig.port,
+        dbName: databaseConfig.databaseName,
+        user: databaseConfig.user,
+        password: databaseConfig.password,
         entities: [
           WalletEntity,
           WalletLedgerEntryEntity,

@@ -15,6 +15,7 @@
     "start:prod": "node dist/main",
     "lint": "oxlint --type-aware src/ test/",
     "test": "bun test",
+    "test:integration": "bun run test/integration/preflight.ts && bun test test/integration",
     "test:watch": "bun test --watch",
     "test:cov": "bun test --coverage"
   },
