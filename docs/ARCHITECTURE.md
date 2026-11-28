@@ -486,6 +486,31 @@ A URL da fila é validada quando `publish()` é chamado, não na inicialização
 
 O envio usa FIFO e seus IDs de grupo/deduplicação, mas a janela de deduplicação do broker não é uma garantia permanente de idempotência. A entrega continua sendo at-least-once e o consumidor deverá deduplicar com Inbox persistente. Também não se promete preservar a ordem causal original entre eventos concorrentes publicados por publishers diferentes.
 
+#### Worker e processamento em lote — A2.3.3
+
+`OutboxPublisherWorker.runOnce()` executa um ciclo invocável de forma independente do timer. Ele chama `claimDue` com tamanho do lote e duração do lease configurados; o claim confirma sua transação curta antes de retornar. Só então o worker envia cada mensagem ao `IntegrationEventPublisher`, sequencialmente, sem manter transação PostgreSQL aberta durante a chamada ao SQS.
+
+Após confirmação do SQS, o worker chama `markPublished` com o ID e o token exato do claim. Um retorno `false` é registrado como lease obsoleto e não há tentativa de atualizar a mensagem por `save`. Falhas de publicação chamam `scheduleRetry` com o mesmo token, horário do relógio injetado e o teto de backoff configurado; não há retry imediato. Falhas ao confirmar ou agendar retry são registradas e não interrompem as demais mensagens do lote. Erros de claim são logados e propagados por `runOnce`.
+
+O lote é sequencial para limitar concorrência. O timeout de cada envio SQS é aplicado por `AbortSignal` na chamada do SDK; ao exceder o prazo, o handler HTTP do SDK aborta a requisição e o adapter lança `SqsPublishTimeoutError`, que segue o fluxo normal de `scheduleRetry`. O cliente SQS faz uma única tentativa por chamada para que o deadline seja previsível; retentativas são persistidas e agendadas pela Outbox. A duração do lease é validada para exceder `batchSize × (publishTimeout + margem por mensagem) + margem por claim`, cobrindo cada publicação, sua confirmação/retry no banco e uma margem final. Com os defaults, o orçamento é `10 × (10s + 5s) + 5s = 155s` e o lease é 180s. Essa margem é um orçamento operacional para latência e operações PostgreSQL; o lease não é renovado. Chamadas concorrentes a `runOnce` na mesma instância compartilham o ciclo ativo. Entre instâncias, `FOR UPDATE SKIP LOCKED` e as atualizações condicionais pelo lease token continuam sendo a proteção, sem promessa de ordenação global ou por aggregate.
+
+A publicação é at-least-once. Se o SQS aceitar a mensagem e o processo cair antes de `markPublished`, o lease expirará e outra execução poderá publicá-la novamente. Uma lease que expire durante uma chamada também pode permitir duplicata; o token obsoleto impede que a execução antiga confirme ou agende retry sobre o estado do novo proprietário.
+
+O agendador usa um timeout nativo de uma única execução, sem dependência adicional. Quando habilitado, o primeiro ciclo começa após o intervalo configurado e o intervalo é contado novamente após o fim do ciclo. No shutdown, o timer é cancelado, o worker aborta a publicação SQS ativa e não inicia outras mensagens do lote. A execução é aguardada até `OUTBOX_WORKER_SHUTDOWN_TIMEOUT_MS`; se excedido, o evento `outbox.scheduler.shutdown_timeout` é registrado e a aplicação pode prosseguir sem declarar a mensagem publicada. `main.ts` habilita os hooks de sinais do NestJS.
+
+| Variável                                    |                                     Default | Validação                                                                       |
+| ------------------------------------------- | ------------------------------------------: | ------------------------------------------------------------------------------- |
+| `OUTBOX_WORKER_ENABLED`                     |                                     `false` | Somente `true` ou `false`; requer `SQS_EVENTS_QUEUE_URL` quando habilitado      |
+| `OUTBOX_WORKER_POLL_INTERVAL_MS`            |                                      `5000` | Inteiro positivo até `2147483647`                                               |
+| `OUTBOX_WORKER_BATCH_SIZE`                  |                                        `10` | Inteiro de `1` a `100`                                                          |
+| `SQS_PUBLISH_TIMEOUT_MS`                    |                                     `10000` | Inteiro positivo até `2147483647`; a chamada do SDK recebe abort signal         |
+| `OUTBOX_WORKER_LEASE_MARGIN_PER_MESSAGE_MS` |                                      `5000` | Margem por publicação e transição PostgreSQL, inteiro positivo até `2147483647` |
+| `OUTBOX_WORKER_LEASE_DURATION_MS`           |                                    `180000` | Deve ser maior que o orçamento calculado para lote, timeout e margens           |
+| `OUTBOX_WORKER_MAX_BACKOFF_MS`              |                                    `300000` | Inteiro positivo até `2147483647`                                               |
+| `OUTBOX_WORKER_SHUTDOWN_TIMEOUT_MS`         | `20000` derivado; `30000` no `.env.example` | Deve cobrir timeout de publicação e transição PostgreSQL                        |
+
+O `.env.example` habilita o worker para o ambiente local. Na configuração da aplicação, ele permanece desabilitado se a variável não for definida. Os logs estruturados registram ciclos, contagens, duração, IDs de evento/tipo/aggregate e erros sem incluir o payload financeiro; ciclos vazios usam nível debug para evitar ruído.
+
 ### SQS e workers
 
 O SQS será utilizado para desacoplar a entrada de operações do processamento assíncrono.
@@ -576,7 +601,7 @@ Dessa forma, os testes unitários não precisam de uma conexão real com Postgre
 
 ### Estado atual da suíte
 
-A suíte completa possui **246 testes passando e nenhum teste falhando**.
+A suíte completa possui **273 testes passando e nenhum teste falhando**.
 
 ## 9. Estado atual do desenvolvimento
 
@@ -653,7 +678,7 @@ A suíte completa possui **246 testes passando e nenhum teste falhando**.
 
 - API HTTP e mapeamento consistente de erros para respostas.
 - Worker e retries de transações `PENDING_REFERENCE`.
-- Worker/scheduler da Outbox integrando claim, lease, retry e `IntegrationEventPublisher`.
+- Testes end-to-end PostgreSQL + LocalStack do fluxo Outbox/SQS (A2.3.4).
 - DLQ e política de retentativas de mensagens.
 - Reconciliação e consultas.
 - Observabilidade.
